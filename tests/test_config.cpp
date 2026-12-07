@@ -328,6 +328,10 @@ TEST_CASE("Shipped config is the editable experimental mainnet profile", "[confi
     CHECK(profile->tunnel.interface_name=="pqvpn0");
     CHECK(profile->tunnel.exit_host=="45.248.37.87");
     CHECK(profile->tunnel.exit_port==9090);
+    // The shipped mainnet profile must declare its listener boundary
+    // explicitly instead of relying on the unenforced "legacy" default.
+    CHECK(profile->network.exposure=="public");
+    CHECK_FALSE(pqvpn::config::validate_config(*profile).has_value());
 
     std::ifstream registry_file(registry_path);
     REQUIRE(registry_file.good());
@@ -346,4 +350,45 @@ TEST_CASE("Shipped config is the editable experimental mainnet profile", "[confi
                std::find(peer.at("roles").begin(),peer.at("roles").end(),"egress")!=peer.at("roles").end();
     });
     CHECK(published_exit!=peers.end());
+}
+
+TEST_CASE("load_config reports the concrete validation failure", "[config][errors]") {
+    std::string error;
+
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config("", error).has_value());
+    CHECK(error == "configuration path is empty");
+
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(temp_config_path("pqvpn_missing_profile.json"), error).has_value());
+    CHECK(error.find("cannot open configuration file") != std::string::npos);
+
+    const std::string invalid_port = temp_config_path("pqvpn_test_error_invalid_port.json");
+    { std::ofstream ofs(invalid_port); ofs << R"({"network":{"port":-1}})"; }
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(invalid_port, error).has_value());
+    CHECK(error.find("Invalid network port") != std::string::npos);
+    std::remove(invalid_port.c_str());
+
+    const std::string malformed = temp_config_path("pqvpn_test_error_malformed.json");
+    { std::ofstream ofs(malformed); ofs << R"({ "network": { "port": 8080 )"; }
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(malformed, error).has_value());
+    CHECK_FALSE(error.empty());
+    std::remove(malformed.c_str());
+
+    const std::string valid = temp_config_path("pqvpn_test_error_valid.json");
+    { std::ofstream ofs(valid); ofs << R"({"network":{"port":9090,"bind_address":"127.0.0.1"}})"; }
+    error.clear();
+    CHECK(pqvpn::config::load_config(valid, error).has_value());
+    CHECK(error.empty());
+    std::remove(valid.c_str());
+}
+
+TEST_CASE("Shipped udp2raw profile declares a loopback boundary", "[config][transport]") {
+    const auto source_root=std::filesystem::path(__FILE__).parent_path().parent_path();
+    const auto profile=pqvpn::config::load_config((source_root/"config.udp2raw.json").string());
+    REQUIRE(profile.has_value());
+    CHECK(profile->network.exposure=="loopback");
+    CHECK(profile->network.bind_address=="127.0.0.1");
 }

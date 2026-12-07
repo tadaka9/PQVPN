@@ -40,7 +40,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Load dependency versions
         shell: bash
@@ -57,7 +57,10 @@ jobs:
         if: matrix.family == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ccache ninja-build pkg-config perl make
+          # libva2/libva-drm2: Qt 6.12's libQt6Multimedia carries DT_NEEDED entries for
+          # these; without them the runner image cannot link targets that pull in
+          # Multimedia (undefined reference to `vaErrorStr`). See issue #68.
+          sudo apt-get install --yes ccache ninja-build pkg-config perl make libva2 libva-drm2
 
       - name: Install build tools on macOS
         if: matrix.family == 'macos'
@@ -186,7 +189,7 @@ jobs:
           done
 
       - name: Preserve Privacy Console render
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: privacy-console-${{ matrix.target }}
           path: ${{ runner.temp }}/pqvpn-console
@@ -319,7 +322,7 @@ jobs:
           python3 packaging/update/build-package.py verify "$output"
 
       - name: Upload release candidate
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: release-candidate-${{ matrix.target }}
           path: |
@@ -344,7 +347,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Load dependency versions
         shell: bash
@@ -497,7 +500,7 @@ jobs:
 
       - name: Preserve Privacy Console render
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: privacy-console-${{ matrix.target }}
           path: ${{ runner.temp }}/pqvpn-console
@@ -645,14 +648,14 @@ jobs:
 
       - name: Preserve installer test logs
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: installer-test-logs-windows-x86_64
           path: ${{ runner.temp }}/pqvpn-package-tests/*.log
           if-no-files-found: ignore
 
       - name: Upload release candidate
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: release-candidate-${{ matrix.target }}
           path: |
@@ -672,7 +675,7 @@ jobs:
     needs: [unix, windows, mobile]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Verify mobile release contract
         run: python3 tools/check-mobile-release-contract.py
       - name: Require every native build
@@ -694,7 +697,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # Native build CI should report qualification gaps, not pretend it is the

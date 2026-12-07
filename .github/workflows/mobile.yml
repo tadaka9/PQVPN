@@ -24,7 +24,7 @@ jobs:
     name: Android arm64 APK
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Load Qt version
         run: |
           cat .github/dependencies.env >> "$GITHUB_ENV"
@@ -126,7 +126,7 @@ jobs:
           grep -F 'pageSizeCompat' "$manifest" >/dev/null
           echo 'PQVPN ELF is 16 KiB aligned; Qt runtime uses the declared Android compatibility mode.'
           sha256sum "$signed" > "$signed.sha256"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-candidate-android-arm64
           path: |
@@ -139,7 +139,7 @@ jobs:
     name: iOS unsigned app bundle
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Load Qt version
         run: |
           cat .github/dependencies.env >> "$GITHUB_ENV"
@@ -147,7 +147,9 @@ jobs:
       - name: Install Qt for iOS
         uses: jurplel/install-qt-action@v4
         with:
-          version: '${{ env.QT_VERSION }}'
+          # 6.12.1 lacks a confirmed ios-target artifact; QT_VERSION_IOS pins the
+          # last version with a successful iOS run (issue #68).
+          version: '${{ env.QT_VERSION_IOS }}'
           host: mac
           target: ios
           arch: ios
@@ -166,7 +168,7 @@ jobs:
           test -n "$app"
           ditto -c -k --sequesterRsrc --keepParent "$app" \
             "PQVPN-$PQVPN_VERSION-ios-arm64-preview-unsigned.zip"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-candidate-ios-arm64
           path: PQVPN-*-ios-arm64-preview-unsigned.zip

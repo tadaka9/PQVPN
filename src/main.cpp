@@ -262,8 +262,8 @@ std::optional<CliArgs> parse_args(int argc, char** argv) {
 
 std::optional<pqvpn::config::Config> load_runtime_config(const CliArgs& args,
                                                          std::string& error) {
-    auto loaded = pqvpn::config::load_config(args.config_path);
-    if (!loaded) { error = "configuration is invalid"; return std::nullopt; }
+    auto loaded = pqvpn::config::load_config(args.config_path, error);
+    if (!loaded) return std::nullopt;
     pqvpn::console::apply_traffic_shaping_override(*loaded, args.traffic_shaping);
     if (const auto override_error =
             pqvpn::console::apply_inner_tunnel_override(*loaded, args.inner_tunnel)) {
