@@ -147,7 +147,9 @@ jobs:
       - name: Install Qt for iOS
         uses: jurplel/install-qt-action@v4
         with:
-          version: '${{ env.QT_VERSION }}'
+          # 6.12.1 lacks a confirmed ios-target artifact; QT_VERSION_IOS pins the
+          # last version with a successful iOS run (issue #68).
+          version: '${{ env.QT_VERSION_IOS }}'
           host: mac
           target: ios
           arch: ios

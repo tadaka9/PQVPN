@@ -57,7 +57,10 @@ jobs:
         if: matrix.family == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ccache ninja-build pkg-config perl make
+          # libva2/libva-drm2: Qt 6.12's libQt6Multimedia carries DT_NEEDED entries for
+          # these; without them the runner image cannot link targets that pull in
+          # Multimedia (undefined reference to `vaErrorStr`). See issue #68.
+          sudo apt-get install --yes ccache ninja-build pkg-config perl make libva2 libva-drm2
 
       - name: Install build tools on macOS
         if: matrix.family == 'macos'
