@@ -125,6 +125,10 @@ FetchContent_Declare(asio
   GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
   GIT_TAG ${PQVPN_ASIO_TAG})
 FetchContent_MakeAvailable(spdlog asio)
+set(PQVPN_ASIO_INCLUDE_DIR "${asio_SOURCE_DIR}/include")
+if(NOT EXISTS "${PQVPN_ASIO_INCLUDE_DIR}/asio.hpp")
+  set(PQVPN_ASIO_INCLUDE_DIR "${asio_SOURCE_DIR}/asio/include")
+endif()
 if(BUILD_TESTING)
   FetchContent_Declare(Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
@@ -143,7 +147,7 @@ set(PQVPN_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/modules
   ${CMAKE_CURRENT_SOURCE_DIR}/src/utils
   ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann_json/include
-  ${asio_SOURCE_DIR}/asio/include
+  ${PQVPN_ASIO_INCLUDE_DIR}
   ${spdlog_SOURCE_DIR}/include)
 
 set(PQVPN_COMMON_LIBS spdlog::spdlog Threads::Threads ${CMAKE_DL_LIBS})
@@ -279,7 +283,7 @@ target_include_directories(pqvpn_platform PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/platform
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/external/nlohmann_json/include
-  ${asio_SOURCE_DIR}/asio/include)
+  ${PQVPN_ASIO_INCLUDE_DIR})
 
 set(PQVPN_NODE_SOURCES src/main.cpp)
 add_executable(pqvpn_node ${PQVPN_NODE_SOURCES})
