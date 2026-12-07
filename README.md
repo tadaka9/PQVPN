@@ -184,7 +184,7 @@ guess an exit address.
 | **Balanced privacy** · recommended | OISD Big | Low–moderate | Everyday blocking with fewer surprises |
 | **Threat defence** | OISD Big + HaGeZi TIF | Low–moderate | Malware, phishing and command-and-control defence |
 | **Family boundaries** | Threat defence + adult and gambling categories | Intentional restrictions | A household policy discussed with the people it affects |
-| **Maximum** · expert | HaGeZi Pro + TIF + family categories | Higher | Operators prepared to diagnose false positives |
+| **Maximum** · expert | OISD Big + HaGeZi Pro + TIF + adult and gambling categories | Higher | Operators prepared to diagnose false positives |
 
 ```text
 Privacy Console → Shield → choose a preset → use its mainnet VPN address
@@ -318,7 +318,8 @@ cmake --build build --target pqvpn_node
 ```
 
 The checked-in [`config.json`](config.json) is the experimental mainnet
-profile. It uses UDP `9090` and the opt-in Helsinki bootstrap published in the
+profile. It uses UDP `9090` with the Stockholm bootstrap and the Helsinki
+exit published in the
 [versioned peer registry](https://tadaka9.github.io/PQVPN/mainnet/peers.json).
 Review every listener, peer and TOFU decision before starting it.
 

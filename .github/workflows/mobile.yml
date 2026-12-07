@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Load Qt version
         run: |
-          cat .github/dependencies.env >> "$GITHUB_ENV"
+          sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' .github/dependencies.env >> "$GITHUB_ENV"
           echo "PQVPN_VERSION=$(tr -d '[:space:]' < PQVPN_VERSION.txt)" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
@@ -142,7 +142,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Load Qt version
         run: |
-          cat .github/dependencies.env >> "$GITHUB_ENV"
+          sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' .github/dependencies.env >> "$GITHUB_ENV"
           echo "PQVPN_VERSION=$(tr -d '[:space:]' < PQVPN_VERSION.txt)" >> "$GITHUB_ENV"
       - name: Install Qt for iOS
         uses: jurplel/install-qt-action@v4

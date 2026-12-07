@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Load dependency versions
-        run: cat .github/dependencies.env >> "$GITHUB_ENV"
+        run: sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' .github/dependencies.env >> "$GITHUB_ENV"
 
       - name: Restore upstream dependency cache
         id: upstream-deps

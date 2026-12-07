@@ -326,7 +326,7 @@ TEST_CASE("Shipped config is the editable experimental mainnet profile", "[confi
     REQUIRE_FALSE(profile->bootstrap.empty());
     CHECK(profile->tunnel.enabled);
     CHECK(profile->tunnel.interface_name=="pqvpn0");
-    CHECK(profile->tunnel.exit_host=="45.248.37.87");
+    CHECK(profile->tunnel.exit_host=="65.108.251.110");
     CHECK(profile->tunnel.exit_port==9090);
     // The shipped mainnet profile must declare its listener boundary
     // explicitly instead of relying on the unenforced "legacy" default.

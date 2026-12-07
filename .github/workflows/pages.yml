@@ -31,7 +31,7 @@ jobs:
           jq -e '
             (.peers | length > 0)
             and ([.peers[] | has("ipv4") and has("ipv6") and has("endpoints") and has("address_status")] | all)
-            and ([.peers[] | select(.ipv6 != null) | .endpoints[] | startswith("[")] | any)
+            and all(.peers[]; .ipv6 == null or (. as $peer | any(.endpoints[]; startswith("[" + $peer.ipv6 + "]:"))))
           ' site/mainnet/peers.json >/dev/null
           grep -F 'id="mainnet"' site/index.html >/dev/null
           grep -F 'id="support"' site/index.html >/dev/null
@@ -48,7 +48,9 @@ jobs:
           grep -F 'bc1qt6lrt8ces62pvp6ws9audr5mdhu0ht9qkga2ll' site/index.html >/dev/null
           grep -F 'DE29100110012626679655' site/index.html >/dev/null
           grep -F 'setInterval(()=>{if(!document.hidden)loadRegistry()},60000)' site/app.js >/dev/null
-          jq -e '.bootstrap[0].host == "65.108.251.110"' config.json >/dev/null
+          jq -e --slurpfile registry site/mainnet/peers.json '
+            (.bootstrap[0] | .host + ":" + (.port | tostring)) == $registry[0].discovery.seed
+          ' config.json >/dev/null
           test -x packaging/linux/pqvpn-mainnet-update
           test -s packaging/linux/pqvpn-mainnet.service
           test -s packaging/linux/pqvpn-mainnet-update.service

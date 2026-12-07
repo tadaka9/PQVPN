@@ -242,13 +242,17 @@ namespace pqvpn::config {
     struct EgressConfig {
         bool enabled = false;
         bool allow_private_destinations = false;
+        bool manage_dns_shield = true;
 
         friend void from_json(const nlohmann::json& j, EgressConfig& value) {
             value.enabled = j.value("enabled", value.enabled);
             value.allow_private_destinations = j.value("allow_private_destinations", value.allow_private_destinations);
+            value.manage_dns_shield = j.value("manage_dns_shield", value.manage_dns_shield);
         }
         friend void to_json(nlohmann::json& j, const EgressConfig& value) {
-            j = {{"enabled", value.enabled}, {"allow_private_destinations", value.allow_private_destinations}};
+            j = {{"enabled", value.enabled},
+                 {"allow_private_destinations", value.allow_private_destinations},
+                 {"manage_dns_shield", value.manage_dns_shield}};
         }
     };
 
