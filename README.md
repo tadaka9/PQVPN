@@ -184,7 +184,7 @@ guess an exit address.
 | **Balanced privacy** · recommended | OISD Big | Low–moderate | Everyday blocking with fewer surprises |
 | **Threat defence** | OISD Big + HaGeZi TIF | Low–moderate | Malware, phishing and command-and-control defence |
 | **Family boundaries** | Threat defence + adult and gambling categories | Intentional restrictions | A household policy discussed with the people it affects |
-| **Maximum** · expert | HaGeZi Pro + TIF + family categories | Higher | Operators prepared to diagnose false positives |
+| **Maximum** · expert | OISD Big + HaGeZi Pro + TIF + adult and gambling categories | Higher | Operators prepared to diagnose false positives |
 
 ```text
 Privacy Console → Shield → choose a preset → use its mainnet VPN address
