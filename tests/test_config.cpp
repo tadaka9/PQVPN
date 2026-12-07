@@ -347,3 +347,36 @@ TEST_CASE("Shipped config is the editable experimental mainnet profile", "[confi
     });
     CHECK(published_exit!=peers.end());
 }
+
+TEST_CASE("load_config reports the concrete validation failure", "[config][errors]") {
+    std::string error;
+
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config("", error).has_value());
+    CHECK(error == "configuration path is empty");
+
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(temp_config_path("pqvpn_missing_profile.json"), error).has_value());
+    CHECK(error.find("cannot open configuration file") != std::string::npos);
+
+    const std::string invalid_port = temp_config_path("pqvpn_test_error_invalid_port.json");
+    { std::ofstream ofs(invalid_port); ofs << R"({"network":{"port":-1}})"; }
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(invalid_port, error).has_value());
+    CHECK(error.find("Invalid network port") != std::string::npos);
+    std::remove(invalid_port.c_str());
+
+    const std::string malformed = temp_config_path("pqvpn_test_error_malformed.json");
+    { std::ofstream ofs(malformed); ofs << R"({ "network": { "port": 8080 )"; }
+    error.clear();
+    CHECK_FALSE(pqvpn::config::load_config(malformed, error).has_value());
+    CHECK_FALSE(error.empty());
+    std::remove(malformed.c_str());
+
+    const std::string valid = temp_config_path("pqvpn_test_error_valid.json");
+    { std::ofstream ofs(valid); ofs << R"({"network":{"port":9090,"bind_address":"127.0.0.1"}})"; }
+    error.clear();
+    CHECK(pqvpn::config::load_config(valid, error).has_value());
+    CHECK(error.empty());
+    std::remove(valid.c_str());
+}
