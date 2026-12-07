@@ -532,8 +532,14 @@ int main(int argc, char** argv) {
     }
 #ifdef __linux__
     if (config->egress.enabled) {
-        node->set_dns_shield_handler([](const std::vector<uint8_t>&, const std::string& ip,
+        node->set_dns_shield_handler([manage_dns_shield = config->egress.manage_dns_shield](
+                                        const std::vector<uint8_t>&, const std::string& ip,
                                         const std::string& profile) {
+            if (!manage_dns_shield) {
+                if (profile != "off")
+                    throw std::runtime_error("exit does not manage DNS Shield profiles");
+                return;
+            }
             if (!apply_exit_shield(ip, profile))
                 throw std::runtime_error("exit Pi-hole policy helper failed closed");
         });

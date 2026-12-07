@@ -12,6 +12,12 @@ PQVPN carries one canonical DNS policy across CLI, TUI and GUI: `off`, `custom`,
 
 `pqvpn-exit-shield provision` creates the Pi-hole groups and list relationships transactionally. `assign INTERNAL_IP PROFILE` removes the previous group relation and inserts exactly one desired relation, so retries are idempotent. The `off` and `dnscrypt` groups deliberately contain no blocklists.
 
+An exit without Pi-hole can set `egress.manage_dns_shield` to `false`.
+It accepts the wire profile `off` and rejects requests for other profiles.
+Clients in this mode need a separate DNS resolver because the virtual Pi-hole
+service address does not provide DNS. The default is `true`, which requires
+successful Pi-hole assignment for every accepted HELLO.
+
 `pqvpn-shield-refresh.timer` updates the exit presets once per day. A randomized delay of up to three hours spreads provider and server load, `AccuracySec=15m` avoids unnecessary wake-ups, and `Persistent=true` performs one catch-up after downtime. The low-priority oneshot runs a single Pi-hole gravity refresh; it does not poll continuously.
 
 Pi-hole belongs on an egress node only. A bootstrap must not install it or expose DNS. Pi-hole ports remain loopback/internal; the public firewall needs PQVPN's transport port only. Additional transports such as udp2raw, Shadowsocks, V2Ray and obfs4 require matching client/server components and must remain disabled until their listener, route and firewall health checks pass.
