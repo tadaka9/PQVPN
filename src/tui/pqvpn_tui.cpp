@@ -453,8 +453,8 @@ bool parse(int argc, char** argv, Options& options) {
 
 std::optional<pqvpn::config::Config> load_runtime_config(const Options& options,
                                                          std::string& error) {
-    auto loaded=pqvpn::config::load_config(options.config);
-    if(!loaded){error="configuration is invalid";return std::nullopt;}
+    auto loaded=pqvpn::config::load_config(options.config,error);
+    if(!loaded)return std::nullopt;
     if(const auto override_error=pqvpn::console::apply_inner_tunnel_override(*loaded,options.inner_tunnel)){
         error=*override_error;return std::nullopt;
     }

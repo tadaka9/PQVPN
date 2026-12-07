@@ -478,13 +478,18 @@ namespace pqvpn::config {
         return std::nullopt;
     }
 
-    inline std::optional<Config> load_config(std::string_view path) {
+    // Parses and validates the file at `path`, reporting why loading failed.
+    // The single-argument overload keeps the historical fail-closed contract
+    // for callers that only need success/failure.
+    inline std::optional<Config> load_config(std::string_view path, std::string& error) {
         if (path.empty()) {
+            error = "configuration path is empty";
             return std::nullopt;
         }
 
         std::ifstream file((std::string(path)));
         if (!file.is_open()) {
+            error = "cannot open configuration file: " + std::string(path);
             return std::nullopt;
         }
 
@@ -496,13 +501,20 @@ namespace pqvpn::config {
 
             auto validation_error = validate_config(cfg);
             if (validation_error) {
-                return std::nullopt; // In a real system we'd return error, but keeping signature simple
+                error = validation_error->message;
+                return std::nullopt;
             }
 
             return cfg;
         } catch (const std::exception& e) {
+            error = e.what();
             return std::nullopt;
         }
+    }
+
+    inline std::optional<Config> load_config(std::string_view path) {
+        std::string ignored_error;
+        return load_config(path, ignored_error);
     }
 } // namespace pqvpn::config
 
