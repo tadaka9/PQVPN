@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "network": "pqvpn-mainnet-alpha",
-  "updated_at": "2026-12-07T22:36:47Z",
-  "release_basis": "Operator-confirmed node identities, authenticated UDP sessions and external IPv4 egress test",
+  "updated_at": "2026-12-07T23:02:39Z",
+  "release_basis": "Operator-confirmed node identities and versions, authenticated UDP sessions and external IPv4 egress test",
   "registry_url": "https://tadaka9.github.io/PQVPN/mainnet/peers.json",
   "discovery": {
     "mode": "opt-in operator registry",
@@ -38,7 +38,7 @@
       "policy_url": "https://tadaka9.github.io/PQVPN/mainnet/sth1-exit-policy.html",
       "abuse_contact": "https://github.com/tadaka9/PQVPN/issues/new?labels=abuse",
       "consent_recorded_at": "2026-10-13",
-      "release": "v0.0.23-10172026-David1-beta-ETHICS",
+      "release": "v0.7.1-12072026-David1-alpha-MAINNET",
       "status": "UDP bootstrap verified"
     },
     {
@@ -63,7 +63,7 @@
       "policy_url": "https://tadaka9.github.io/PQVPN/mainnet/hel1-bootstrap-policy.html",
       "abuse_contact": "https://github.com/tadaka9/PQVPN/issues/new?labels=abuse",
       "consent_recorded_at": "2026-10-13",
-      "release": "Local 0.7.0 alpha build with DNS Shield fix",
+      "release": "v0.7.1-12072026-David1-alpha-MAINNET",
       "status": "IPv4 egress verified"
     }
   ]

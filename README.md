@@ -318,7 +318,8 @@ cmake --build build --target pqvpn_node
 ```
 
 The checked-in [`config.json`](config.json) is the experimental mainnet
-profile. It uses UDP `9090` and the opt-in Helsinki bootstrap published in the
+profile. It uses UDP `9090` with the Stockholm bootstrap and the Helsinki
+exit published in the
 [versioned peer registry](https://tadaka9.github.io/PQVPN/mainnet/peers.json).
 Review every listener, peer and TOFU decision before starting it.
 
