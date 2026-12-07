@@ -328,6 +328,10 @@ TEST_CASE("Shipped config is the editable experimental mainnet profile", "[confi
     CHECK(profile->tunnel.interface_name=="pqvpn0");
     CHECK(profile->tunnel.exit_host=="45.248.37.87");
     CHECK(profile->tunnel.exit_port==9090);
+    // The shipped mainnet profile must declare its listener boundary
+    // explicitly instead of relying on the unenforced "legacy" default.
+    CHECK(profile->network.exposure=="public");
+    CHECK_FALSE(pqvpn::config::validate_config(*profile).has_value());
 
     std::ifstream registry_file(registry_path);
     REQUIRE(registry_file.good());
@@ -379,4 +383,12 @@ TEST_CASE("load_config reports the concrete validation failure", "[config][error
     CHECK(pqvpn::config::load_config(valid, error).has_value());
     CHECK(error.empty());
     std::remove(valid.c_str());
+}
+
+TEST_CASE("Shipped udp2raw profile declares a loopback boundary", "[config][transport]") {
+    const auto source_root=std::filesystem::path(__FILE__).parent_path().parent_path();
+    const auto profile=pqvpn::config::load_config((source_root/"config.udp2raw.json").string());
+    REQUIRE(profile.has_value());
+    CHECK(profile->network.exposure=="loopback");
+    CHECK(profile->network.bind_address=="127.0.0.1");
 }
