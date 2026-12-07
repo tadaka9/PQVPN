@@ -23,7 +23,7 @@ INSERT OR IGNORE INTO adlist(address,enabled,comment) VALUES
  ('https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt',1,'PQVPN Shield: HaGeZi NSFW'),
  ('https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/gambling.txt',1,'PQVPN Shield: HaGeZi Gambling');
 DELETE FROM adlist_by_group WHERE adlist_id IN (SELECT id FROM adlist WHERE comment LIKE 'PQVPN Shield:%');
-INSERT OR IGNORE INTO adlist_by_group SELECT a.id,g.id FROM adlist a,\"group\" g WHERE a.address='https://big.oisd.nl/' AND g.name IN ('PQVPN-privacy','PQVPN-security','PQVPN-family','PQVPN-maximum');
+INSERT OR IGNORE INTO adlist_by_group SELECT a.id,g.id FROM adlist a,\"group\" g WHERE a.address='https://big.oisd.nl/' AND g.name IN ('PQVPN-privacy','PQVPN-security','PQVPN-family');
 INSERT OR IGNORE INTO adlist_by_group SELECT a.id,g.id FROM adlist a,\"group\" g WHERE a.address LIKE '%/tif.txt' AND g.name IN ('PQVPN-security','PQVPN-family','PQVPN-maximum');
 INSERT OR IGNORE INTO adlist_by_group SELECT a.id,g.id FROM adlist a,\"group\" g WHERE a.address LIKE '%/pro.txt' AND g.name='PQVPN-maximum';
 INSERT OR IGNORE INTO adlist_by_group SELECT a.id,g.id FROM adlist a,\"group\" g WHERE (a.address LIKE '%/nsfw.txt' OR a.address LIKE '%/gambling.txt') AND g.name IN ('PQVPN-family','PQVPN-maximum');
