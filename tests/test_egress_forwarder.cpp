@@ -239,6 +239,27 @@ TEST_CASE("egress blocks private destinations by default", "[egress][policy]") {
     REQUIRE(fwd.flow_count() == 0);
 }
 
+TEST_CASE("Virtual DNS is restricted to the authenticated address and DNS port", "[egress][policy]") {
+    asio::io_context io;
+    pqvpn::egress::EgressForwarder forwarder(io);
+    forwarder.set_sender([](const auto&, const auto&) { return true; });
+    const std::vector<std::uint8_t> peer(32, 0);
+    const auto service = asio::ip::make_address("100.64.0.1");
+    const auto send = [&](const char* source, std::uint16_t port) {
+        const std::uint8_t payload[] = {42};
+        const auto frame = pqvpn::egress::build_udp_frame(
+            kEgressMacExpected, kClientMac, asio::ip::make_address(source), service,
+            50000, port, payload, sizeof(payload));
+        REQUIRE(forwarder.handle_frame(frame.data(), frame.size(), peer));
+        CHECK(forwarder.flow_count() == 0);
+    };
+
+    send("100.64.0.2", 53); // The feature is disabled by default.
+    forwarder.set_dns_shield_enabled(true);
+    send("100.64.0.3", 53);
+    send("100.64.0.2", 1053);
+}
+
 TEST_CASE("built TCP and UDP frames carry valid checksums", "[egress][checksums]") {
     const Mac dst{{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}};
     const Mac src{{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}};

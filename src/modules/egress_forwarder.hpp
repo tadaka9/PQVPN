@@ -172,6 +172,7 @@ public:
     ~EgressForwarder();
 
     void set_sender(FrameSender sender) { sender_ = std::move(sender); }
+    void set_dns_shield_enabled(bool enabled) { dns_shield_enabled_ = enabled; }
     void set_allow_private_destinations(bool allowed) { allow_private_destinations_ = allowed; }
 
     // The virtual gateway IP this exit answers for (ICMP echo). Defaults to
@@ -319,6 +320,7 @@ private:
     asio::steady_timer sweeper_;
     bool sweeping_ = false;
     bool allow_private_destinations_ = false;
+    bool dns_shield_enabled_ = false;
 };
 
 } // namespace pqvpn::egress

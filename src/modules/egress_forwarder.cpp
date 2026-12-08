@@ -14,6 +14,9 @@
 namespace pqvpn::egress {
 namespace {
 
+constexpr std::uint16_t kLocalShieldDnsPort = 1053;
+const auto kShieldDnsAddress = asio::ip::make_address_v4(shield::dns_service_ipv4.data());
+
 constexpr std::size_t kMaxPendingBytes = 1u << 20;    // client->server queue cap (1 MiB)
 constexpr std::size_t kMaxOooEntries = 64;            // out-of-order segment cap
 // The tunnel is a lossy datagram transport, not a kernel TCP socket.  Bursting
@@ -365,9 +368,15 @@ bool EgressForwarder::dispatch_l4(const Mac& client_mac, const asio::ip::address
         pqvpn::logging::Logger::debug("egress: consuming unsupported ICMPv6");
         return kConsumed;
     }
-    if ((proto == 6 || proto == 17) && !allow_private_destinations_ && !is_public_destination(srv_addr)) {
-        pqvpn::logging::Logger::warn("egress: refusing private or reserved destination {}", srv_addr.to_string());
-        return kConsumed;
+    if (proto == 6 || proto == 17) {
+        if (srv_addr == kShieldDnsAddress) {
+            const auto assigned = shield::internal_ipv4(owner_peer);
+            if (!dns_shield_enabled_ || l4_len < 4 || ntohs_u(l4 + 2) != 53 || !assigned ||
+                c_addr != asio::ip::make_address_v4(*assigned)) return kConsumed;
+        } else if (!allow_private_destinations_ && !is_public_destination(srv_addr)) {
+            pqvpn::logging::Logger::warn("egress: refusing private or reserved destination {}", srv_addr.to_string());
+            return kConsumed;
+        }
     }
     if (proto == 6) {
         if (l4_len < 20) return kConsumed;
@@ -659,8 +668,7 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
             pqvpn::logging::Logger::warn("egress: cannot open TCP socket: {}", open_ec.message());
             return;
         }
-        const bool local_dns = sp == 53 && srv_addr.is_v4() &&
-            srv_addr.to_string() == shield::dns_service_ipv4;
+        const bool local_dns = sp == 53 && srv_addr == kShieldDnsAddress;
         if (local_dns) {
             f->sock->bind(asio::ip::tcp::endpoint(c_addr, 0), open_ec);
             if (open_ec) {
@@ -670,7 +678,8 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
             }
         }
         f->target = asio::ip::tcp::endpoint(
-            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr, sp);
+            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr,
+            local_dns ? kLocalShieldDnsPort : sp);
         f->last_activity = now_seconds();
         tcp_flows_.emplace(key, f);
         pqvpn::logging::Logger::info(
@@ -1108,8 +1117,7 @@ void EgressForwarder::handle_udp(const Mac& client_mac, const asio::ip::address&
             pqvpn::logging::Logger::warn("egress: cannot open UDP socket: {}", open_ec.message());
             return;
         }
-        const bool local_dns = sp == 53 && srv_addr.is_v4() &&
-            srv_addr.to_string() == shield::dns_service_ipv4;
+        const bool local_dns = sp == 53 && srv_addr == kShieldDnsAddress;
         if (srv_addr.is_v6()) {
             f->sock->bind(asio::ip::udp::endpoint(asio::ip::address_v6::any(), 0), open_ec);
         } else {
@@ -1121,7 +1129,8 @@ void EgressForwarder::handle_udp(const Mac& client_mac, const asio::ip::address&
             return;
         }
         f->target = asio::ip::udp::endpoint(
-            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr, sp);
+            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr,
+            local_dns ? kLocalShieldDnsPort : sp);
         f->last_activity = now_seconds();
         udp_flows_.emplace(key, f);
         pqvpn::logging::Logger::info("egress: new UDP flow {}:{} -> {}:{} ({} bytes)",

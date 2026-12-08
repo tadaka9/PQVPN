@@ -38,7 +38,6 @@ mkdir -p \
     "$PKG_ROOT/DEBIAN" \
     "$PKG_ROOT/usr/bin" \
     "$PKG_ROOT/etc/pqvpn" \
-    "$PKG_ROOT/etc/sudoers.d" \
     "$PKG_ROOT/usr/share/pqvpn" \
     "$PKG_ROOT/usr/lib/systemd/system" \
     "$PKG_ROOT/usr/lib/sysctl.d" \
@@ -112,7 +111,6 @@ install -m 0644 config.udp2raw.json "$PKG_ROOT/etc/pqvpn/config.udp2raw.json.exa
 install -m 0644 README.md LICENSE "$PKG_ROOT/usr/share/pqvpn/"
 install -m 0755 packaging/linux/pqvpn-linux-network "$PKG_ROOT/usr/lib/pqvpn/pqvpn-linux-network"
 install -m 0755 packaging/linux/pqvpn-exit-shield "$PKG_ROOT/usr/lib/pqvpn/pqvpn-exit-shield"
-install -m 0440 packaging/linux/pqvpn-exit-shield.sudoers "$PKG_ROOT/etc/sudoers.d/pqvpn-exit-shield"
 install -m 0755 packaging/linux/pqvpn-research-compute "$PKG_ROOT/usr/lib/pqvpn/pqvpn-research-compute"
 install -m 0755 packaging/transports/pqvpn-tcp-relay.py "$PKG_ROOT/usr/lib/pqvpn/pqvpn-tcp-relay"
 install -m 0644 packaging/linux/49-pqvpn-network.rules "$PKG_ROOT/usr/share/polkit-1/rules.d/49-pqvpn-network.rules"
@@ -142,6 +140,8 @@ fi
 install -m 0644 packaging/linux/pqvpn-seed-tcp.service \
     packaging/linux/pqvpn-seed-health.service \
     packaging/linux/pqvpn-seed-health.timer \
+    packaging/linux/pqvpn-shield.socket \
+    packaging/linux/pqvpn-shield@.service \
     packaging/linux/pqvpn-shield-refresh.service \
     packaging/linux/pqvpn-shield-refresh.timer "$PKG_ROOT/usr/lib/systemd/system/"
 

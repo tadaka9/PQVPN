@@ -1,0 +1,15 @@
+[Unit]
+Description=PQVPN exit DNS Shield assignment socket
+ConditionPathExists=/etc/pihole/gravity.db
+
+[Socket]
+ListenStream=/run/pqvpn-shield.sock
+SocketUser=root
+SocketGroup=pqvpn
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
