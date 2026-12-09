@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <optional>
+#include <cmath>
 #include <random>
 #include <vector>
 
@@ -14,23 +16,41 @@
 namespace pqvpn::egress {
 namespace {
 
-constexpr std::size_t kMaxPendingBytes = 1u << 20;    // client->server queue cap (1 MiB)
-constexpr std::size_t kMaxOooEntries = 64;            // out-of-order segment cap
+constexpr std::uint16_t kLocalShieldDnsPort = 1053;
+const auto kShieldDnsAddress = asio::ip::make_address_v4(shield::dns_service_ipv4.data());
+
+// Upload (client -> server): the bridge is the TCP receiver. Its advertised
+// window is tied to what is actually buffered, so a fast client is slowed by
+// flow control instead of overflowing a queue. One flow may hold a full
+// gigabit bandwidth-delay product (~16 MiB covers 1 Gbit/s at 130 ms); all
+// flows share a budget.
+constexpr std::size_t kMaxReceiveWindow = 16u * 1024u * 1024u;
+constexpr std::size_t kMinReceiveWindow = 256u * 1024u;
+constexpr std::size_t kGlobalReceiveBytes = 128u * 1024u * 1024u;
 // The tunnel is a lossy datagram transport, not a kernel TCP socket.  Bursting
 // hundreds of encrypted frames before the client can ACK them overruns normal
 // UDP receive buffers and used to stall large downloads after roughly one TCP
 // window.  Keep one conservative flight on the wire and retain enough server
 // data to absorb the upstream socket while ACKs cross the tunnel.
-constexpr std::size_t kMaxServerBuffer = 1u << 20;     // un-delivered server bytes cap (1 MiB)
-constexpr std::size_t kServerReadSize = 64u * 1024u;
+constexpr std::size_t kMaxServerBuffer = 4u * 1024u * 1024u; // un-delivered server bytes
+constexpr std::size_t kServerReadSize = 256u * 1024u;
 constexpr std::size_t kInitialInFlightBytes = 32u * 1024u;
-// 8 MiB covers roughly 1 Gbit/s across a 64 ms path. The aggregate budget
+// 16 MiB covers roughly 1 Gbit/s across a 128 ms path. The aggregate budget
 // prevents many authenticated flows from allocating that amount each.
-constexpr std::size_t kMaxInFlightBytes = 8u * 1024u * 1024u;
-constexpr std::size_t kGlobalInFlightBytes = 64u * 1024u * 1024u;
+constexpr std::size_t kMaxInFlightBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kGlobalInFlightBytes = 128u * 1024u * 1024u;
 constexpr std::size_t kPacingBurstBytes = 128u * 1024u;
 constexpr auto kPacingInterval = std::chrono::microseconds(250);
-constexpr std::uint8_t kServerWindowScale = 4; // advertise a bounded ~1 MiB upload window
+// Bursts up to this much ahead of the pacing schedule are allowed (timer
+// granularity; keeps the event loop from waking for every segment).
+constexpr auto kPacingSlack = std::chrono::microseconds(500);
+// Window scale 8 lets the 16-bit window field express up to 16 MiB.
+constexpr std::uint8_t kServerWindowScale = 8;
+// RTO bounds per RFC 6298, with a 300 ms floor so queueing on a busy
+// tunnel does not trigger spurious timeouts.
+constexpr double kMinRto = 0.3;
+constexpr double kMaxRto = 60.0;
+constexpr unsigned kMaxRtoAttempts = 12;
 constexpr double kTcpIdleTimeoutSeconds = 300.0;
 constexpr double kUdpIdleTimeoutSeconds = 60.0;
 constexpr std::size_t kMaxFlows = 512;
@@ -365,9 +385,15 @@ bool EgressForwarder::dispatch_l4(const Mac& client_mac, const asio::ip::address
         pqvpn::logging::Logger::debug("egress: consuming unsupported ICMPv6");
         return kConsumed;
     }
-    if ((proto == 6 || proto == 17) && !allow_private_destinations_ && !is_public_destination(srv_addr)) {
-        pqvpn::logging::Logger::warn("egress: refusing private or reserved destination {}", srv_addr.to_string());
-        return kConsumed;
+    if (proto == 6 || proto == 17) {
+        if (srv_addr == kShieldDnsAddress) {
+            const auto assigned = shield::internal_ipv4(owner_peer);
+            if (!dns_shield_enabled_ || l4_len < 4 || ntohs_u(l4 + 2) != 53 || !assigned ||
+                c_addr != asio::ip::make_address_v4(*assigned)) return kConsumed;
+        } else if (!allow_private_destinations_ && !is_public_destination(srv_addr)) {
+            pqvpn::logging::Logger::warn("egress: refusing private or reserved destination {}", srv_addr.to_string());
+            return kConsumed;
+        }
     }
     if (proto == 6) {
         if (l4_len < 20) return kConsumed;
@@ -611,7 +637,7 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
     auto it = tcp_flows_.find(key);
     if (it == tcp_flows_.end()) {
         if (!(flags & kFlagSyn)) {
-            pqvpn::logging::Logger::warn("egress: TCP frame without SYN; refusing to join mid-stream");
+            pqvpn::logging::Logger::debug("egress: TCP frame without SYN; refusing to join mid-stream");
             return; // fail closed: no flow is created
         }
         if (flow_count() >= kMaxFlows) {
@@ -634,8 +660,9 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
         f->isn_s = random_isn();
         f->send_next = f->isn_s + 1;
         f->client_window_bytes = advertised_window;
-        // Parse MSS (kind 2) and window scale (kind 3). The SYN window itself
-        // is never scaled; scaling applies to subsequent segments only.
+        f->congestion_window = kInitialInFlightBytes;
+        // Parse MSS (2), window scale (3) and SACK-permitted (4). The SYN
+        // window itself is never scaled; scaling applies to later segments.
         for (std::size_t i = 20; i < dataoff;) {
             const auto kind = l4[i];
             if (kind == 0) break; // end of options
@@ -644,8 +671,11 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
             const auto olen = l4[i + 1];
             if (olen < 2 || i + olen > dataoff) break;
             if (kind == 2 && olen == 4) f->mss_c = ntohs_u(l4 + i + 2);
-            if (kind == 3 && olen == 3)
+            if (kind == 3 && olen == 3) {
+                f->client_window_scale_ok = true;
                 f->client_window_scale = std::min<std::uint8_t>(l4[i + 2], 14);
+            }
+            if (kind == 4 && olen == 2) f->sack_ok = true;
             i += olen;
         }
         f->mss_c = std::max<std::uint16_t>(f->mss_c, 536);
@@ -659,8 +689,7 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
             pqvpn::logging::Logger::warn("egress: cannot open TCP socket: {}", open_ec.message());
             return;
         }
-        const bool local_dns = sp == 53 && srv_addr.is_v4() &&
-            srv_addr.to_string() == shield::dns_service_ipv4;
+        const bool local_dns = sp == 53 && srv_addr == kShieldDnsAddress;
         if (local_dns) {
             f->sock->bind(asio::ip::tcp::endpoint(c_addr, 0), open_ec);
             if (open_ec) {
@@ -670,7 +699,8 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
             }
         }
         f->target = asio::ip::tcp::endpoint(
-            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr, sp);
+            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr,
+            local_dns ? kLocalShieldDnsPort : sp);
         f->last_activity = now_seconds();
         tcp_flows_.emplace(key, f);
         pqvpn::logging::Logger::info(
@@ -683,14 +713,9 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
     auto f = it->second;
     if (f->closed) return;
     f->last_activity = now_seconds();
+    f->last_client_window = f->client_window_bytes;
     f->client_window_bytes = static_cast<std::size_t>(advertised_window)
-                             << f->client_window_scale;
-
-    if (flags & kFlagAck) {
-        f->c_ack = ack;
-        f->have_c_ack = true;
-        process_client_ack(f, ack);
-    }
+                             << (f->client_window_scale_ok ? f->client_window_scale : 0);
 
     if (flags & kFlagRst) {
         pqvpn::logging::Logger::info("egress: client RST; closing TCP flow");
@@ -703,21 +728,48 @@ void EgressForwarder::handle_tcp(const Mac& client_mac, const asio::ip::address&
         return;
     }
 
+    if (flags & kFlagAck) {
+        f->c_ack = ack;
+        f->have_c_ack = true;
+        // A pure ACK (no payload, no FIN/SYN) is what RFC 5681 counts as a
+        // duplicate when it does not advance the window.
+        const bool pure = plen == 0 && !(flags & (kFlagFin | kFlagSyn)) &&
+                          f->client_window_bytes == f->last_client_window;
+        process_client_ack(f, ack, pure, l4 + 20, dataoff - 20);
+        if (f->closed) return;
+    }
+
     if (flags & kFlagFin) {
-        f->c_fin_seen = true;
-        if (!f->send_shutdown_done && f->sock) {
+        // The FIN occupies the sequence number after the segment's payload;
+        // honour it only once every preceding byte arrived in order.
+        const auto fin_seq = seq + static_cast<std::uint32_t>(plen);
+        accept_client_data(f, seq, payload, plen);
+        if (f->closed) return;
+        if (!f->c_fin_seen && seq_eq(fin_seq, f->recv_next)) {
+            f->c_fin_seen = true;
+            f->recv_next += 1;
+            f->recv_offset += 1;
+        }
+        if (f->c_fin_seen && !f->send_shutdown_done && f->sock && !f->flushing &&
+            f->pending.empty()) {
             asio::error_code ec;
             f->sock->shutdown(asio::socket_base::shutdown_type::shutdown_send, ec);
             f->send_shutdown_done = true;
         }
-        if (f->fin_sent_c) abort_flow(f, false); // both directions done: release
+        if (f->syn_ack_sent) send_ack_to_client(f);
+        if (f->c_fin_seen && f->fin_sent_c && f->send_shutdown_done && f->unacked.empty()) {
+            abort_flow(f, false); // both directions done: release
+            return;
+        }
+        deliver_server_bytes(f);
+        return;
     }
 
-    accept_client_data(f, seq, payload, plen);
-    if (f->syn_ack_sent && !f->closed) {
-        send_ack_to_client(f); // cumulative ACK (also answers pure retransmits)
-        deliver_server_bytes(f); // an ACK may have lifted backpressure
+    if (plen != 0) {
+        accept_client_data(f, seq, payload, plen);
+        if (f->closed) return;
     }
+    if (f->syn_ack_sent && !f->closed) deliver_server_bytes(f); // an ACK may lift backpressure
 }
 
 void EgressForwarder::start_connect(std::shared_ptr<TcpFlow> f) {
@@ -743,17 +795,23 @@ void EgressForwarder::on_connect_done(std::weak_ptr<TcpFlow> w, const asio::erro
         abort_flow(f, false);
         return;
     }
+    asio::error_code opt_ec;
+    f->sock->set_option(asio::ip::tcp::no_delay(true), opt_ec); // bytes already batched
     f->syn_ack_sent = true;
     pqvpn::logging::Logger::info(
         "egress: TCP flow established {}:{} -> {}:{} (client ISN {:X}, egress ISN {:X})",
         f->client_addr.to_string(), f->client_port, f->server_addr.to_string(), f->server_port,
         f->isn_c, f->isn_s);
     // Synthesized SYN-ACK: our own ISN for the S->C direction, acknowledging
-    // the client's SYN. Advertise a bounded window scale so uploads can fill
-    // a WAN bandwidth-delay product without permitting an unbounded queue.
+    // the client's SYN. Window scaling and SACK are echoed only when the
+    // client offered them (RFC 7323 / RFC 2018).
     std::vector<uint8_t> options = {2, 4}; // MSS option
     put_nbo16(options, f->mss_c);
-    options.insert(options.end(), {1, 3, 3, kServerWindowScale}); // NOP + window scale
+    if (f->client_window_scale_ok)
+        options.insert(options.end(), {1, 3, 3, kServerWindowScale}); // NOP + window scale
+    if (f->sack_ok) options.insert(options.end(), {1, 1, 4, 2});      // NOP NOP SACK-permitted
+    f->advertised_edge = 65535;
+    f->last_advertised_window = 65535;
     emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
                          f->server_port, f->client_port, kFlagSyn | kFlagAck, f->isn_s,
                          f->isn_c + 1, 65535, options),
@@ -762,49 +820,174 @@ void EgressForwarder::on_connect_done(std::weak_ptr<TcpFlow> w, const asio::erro
     try_flush(w); // drain anything buffered while we were dialing
 }
 
+std::size_t EgressForwarder::receive_capacity() const {
+    // Each flow may buffer up to one WAN bandwidth-delay product; many flows
+    // share an aggregate budget so authenticated peers cannot pin memory.
+    const auto flows = std::max<std::size_t>(tcp_flows_.size(), 1);
+    return std::clamp(kGlobalReceiveBytes / flows, kMinReceiveWindow, kMaxReceiveWindow);
+}
+
+std::uint16_t EgressForwarder::receive_window_field(const std::shared_ptr<TcpFlow>& f) {
+    const auto buffered = f->pending.size() + f->writing_bytes;
+    const auto capacity = receive_capacity();
+    std::size_t available = buffered >= capacity ? 0 : capacity - buffered;
+    if (total_tcp_rx_buffered_ >= kGlobalReceiveBytes) available = 0;
+    // Never retract a right edge that was already promised (RFC 9293 3.8.6).
+    const auto edge = f->recv_offset + available;
+    if (edge < f->advertised_edge) available = static_cast<std::size_t>(f->advertised_edge - f->recv_offset);
+    const unsigned shift = f->client_window_scale_ok ? kServerWindowScale : 0;
+    const auto field = std::min<std::size_t>(available >> shift, 65535);
+    const auto effective = field << shift;
+    f->advertised_edge = std::max(f->advertised_edge, f->recv_offset + effective);
+    f->last_advertised_window = effective;
+    return static_cast<std::uint16_t>(field);
+}
+
+std::vector<uint8_t> EgressForwarder::sack_options(const std::shared_ptr<TcpFlow>& f) const {
+    std::vector<uint8_t> out;
+    if (!f->sack_ok || f->ooo.empty()) return out;
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks(f->ooo_ranges.begin(),
+                                                                       f->ooo_ranges.end());
+    // RFC 2018: the first block reports the most recently received segment.
+    std::size_t first = 0;
+    for (std::size_t i = 0; i < blocks.size(); ++i)
+        if (f->last_ooo_offset >= blocks[i].first && f->last_ooo_offset < blocks[i].second) {
+            first = i;
+            break;
+        }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ordered{blocks[first]};
+    for (std::size_t i = 0; i < blocks.size() && ordered.size() < 4; ++i)
+        if (i != first) ordered.push_back(blocks[i]);
+    out = {1, 1, 5, static_cast<std::uint8_t>(2 + 8 * ordered.size())};
+    // (Only the first and up to three further blocks are reported.)
+    for (const auto& [left, right] : ordered) {
+        const auto l = f->recv_next + static_cast<std::uint32_t>(left - f->recv_offset);
+        const auto r = f->recv_next + static_cast<std::uint32_t>(right - f->recv_offset);
+        put_nbo32(out, l);
+        put_nbo32(out, r);
+    }
+    return out;
+}
+
 void EgressForwarder::accept_client_data(std::shared_ptr<TcpFlow> f, std::uint32_t seq,
                                          const std::uint8_t* payload, std::size_t plen) {
     if (plen == 0 || f->closed) return;
-    if (seq_eq(seq, f->recv_next)) {
-        append_pending(f, payload, plen);
-        // In-order bytes are accepted now: advance the expected sequence so
-        // subsequent ACKs and OOO bookkeeping reflect what we have seen.
-        f->recv_next += static_cast<std::uint32_t>(plen);
-        drain_ooo(f);
-        try_flush(std::weak_ptr<TcpFlow>(f));
-    } else if (seq_lt(seq, f->recv_next)) {
-        // Duplicate / retransmit of already-accepted bytes: the cumulative ACK
-        // sent by the caller is enough.
-    } else {
-        if (f->ooo.size() >= kMaxOooEntries) {
-            pqvpn::logging::Logger::warn("egress: out-of-order buffer full; resetting flow");
-            abort_flow(f, true);
-            return;
-        }
-        f->ooo[seq] = std::vector<uint8_t>(payload, payload + plen);
-        drain_ooo(f);
-        try_flush(std::weak_ptr<TcpFlow>(f));
+    // Place the segment in the 64-bit stream, relative to recv_next.
+    const auto delta = static_cast<std::int32_t>(seq - f->recv_next);
+    if (delta < 0 && static_cast<std::size_t>(-static_cast<std::int64_t>(delta)) >= plen) {
+        // Entirely old (retransmission of bytes we hold): re-ACK at once so the
+        // sender's recovery advances (RFC 9293 3.10.7.4).
+        send_ack_to_client(f);
+        return;
     }
+    std::int64_t offset = static_cast<std::int64_t>(f->recv_offset) + delta;
+    if (offset < static_cast<std::int64_t>(f->recv_offset)) {
+        const auto skip = static_cast<std::size_t>(static_cast<std::int64_t>(f->recv_offset) - offset);
+        payload += skip;
+        plen -= skip;
+        offset = static_cast<std::int64_t>(f->recv_offset);
+    }
+    // Trim to the right edge we promised. Bytes beyond it are dropped (the
+    // sender retransmits them) instead of resetting a healthy flow.
+    const auto start = static_cast<std::uint64_t>(offset);
+    const auto edge = std::max(f->advertised_edge, f->recv_offset);
+    if (start >= edge) {
+        send_ack_to_client(f);
+        return;
+    }
+    if (start + plen > edge) plen = static_cast<std::size_t>(edge - start);
+
+    if (start == f->recv_offset) {
+        append_pending(f, payload, plen);
+        f->recv_next += static_cast<std::uint32_t>(plen);
+        f->recv_offset += plen;
+        const bool filled_hole = !f->ooo.empty();
+        drain_ooo(f);
+        try_flush(std::weak_ptr<TcpFlow>(f));
+        if (filled_hole) {
+            send_ack_to_client(f); // repair progress must be reported at once
+        } else if (++f->unacked_rx_segments >= 2) {
+            send_ack_to_client(f); // RFC 5681: ACK at least every second segment
+        } else {
+            schedule_ack(f);
+        }
+        return;
+    }
+    // Out of order: keep the longest copy for this offset (bounded by the
+    // window, which bounds memory), then emit an immediate duplicate ACK that
+    // carries SACK blocks.
+    auto existing = f->ooo.find(start);
+    if (existing == f->ooo.end() || existing->second.size() < plen) {
+        if (existing != f->ooo.end()) f->ooo_bytes -= existing->second.size();
+        f->ooo[start] = std::vector<uint8_t>(payload, payload + plen);
+        f->ooo_bytes += plen;
+        // Merge [start, start+plen) into the SACK range map.
+        auto lo = start, hi = start + plen;
+        auto next = f->ooo_ranges.upper_bound(lo);
+        if (next != f->ooo_ranges.begin()) {
+            auto prev = std::prev(next);
+            if (prev->second >= lo) {
+                lo = prev->first;
+                hi = std::max(hi, prev->second);
+                next = f->ooo_ranges.erase(prev);
+            }
+        }
+        while (next != f->ooo_ranges.end() && next->first <= hi) {
+            hi = std::max(hi, next->second);
+            next = f->ooo_ranges.erase(next);
+        }
+        f->ooo_ranges.emplace(lo, hi);
+    }
+    f->last_ooo_offset = start;
+    send_ack_to_client(f);
 }
 
 void EgressForwarder::drain_ooo(std::shared_ptr<TcpFlow> f) {
-    while (true) {
-        auto it = f->ooo.find(f->recv_next);
-        if (it == f->ooo.end()) break;
-        append_pending(f, it->second.data(), it->second.size());
-        f->recv_next += static_cast<std::uint32_t>(it->second.size());
+    while (!f->closed && !f->ooo.empty()) {
+        auto it = f->ooo.begin();
+        if (it->first > f->recv_offset) break; // a hole remains
+        const auto end = it->first + it->second.size();
+        if (end > f->recv_offset) {
+            const auto skip = static_cast<std::size_t>(f->recv_offset - it->first);
+            const auto remaining = it->second.size() - skip;
+            append_pending(f, it->second.data() + skip, remaining);
+            f->recv_next += static_cast<std::uint32_t>(remaining);
+            f->recv_offset += remaining;
+        }
+        f->ooo_bytes -= it->second.size();
         f->ooo.erase(it);
+    }
+    while (!f->ooo_ranges.empty() && f->ooo_ranges.begin()->first <= f->recv_offset) {
+        auto range = f->ooo_ranges.begin();
+        if (range->second > f->recv_offset) {
+            const auto end = range->second;
+            f->ooo_ranges.erase(range);
+            f->ooo_ranges.emplace(f->recv_offset, end);
+            break;
+        }
+        f->ooo_ranges.erase(range);
     }
 }
 
 void EgressForwarder::append_pending(std::shared_ptr<TcpFlow> f, const std::uint8_t* p,
                                      std::size_t n) {
-    if (f->pending.size() + n > kMaxPendingBytes) {
-        pqvpn::logging::Logger::warn("egress: client upload queue overflow; resetting flow");
-        abort_flow(f, true);
-        return;
-    }
+    // The receive window already bounds what may be buffered here.
     f->pending.insert(f->pending.end(), p, p + n);
+    total_tcp_rx_buffered_ += n;
+}
+
+void EgressForwarder::schedule_ack(const std::shared_ptr<TcpFlow>& f) {
+    if (f->ack_scheduled) return;
+    f->ack_scheduled = true;
+    std::weak_ptr<TcpFlow> weak = f;
+    // Coalesce ACKs within one event-loop turn: any segments that arrive in
+    // the same batch share a single ACK.
+    asio::post(io_, [this, weak] {
+        auto flow = weak.lock();
+        if (!flow || flow->closed) return;
+        flow->ack_scheduled = false;
+        if (flow->unacked_rx_segments != 0) send_ack_to_client(flow);
+    });
 }
 
 void EgressForwarder::try_flush(std::weak_ptr<TcpFlow> w) {
@@ -815,19 +998,39 @@ void EgressForwarder::try_flush(std::weak_ptr<TcpFlow> w) {
     // this function returns (the handler does not capture it by value).
     auto data = std::make_shared<std::vector<uint8_t>>();
     data->swap(f->pending);
+    f->writing_bytes = data->size();
     asio::async_write(
         *f->sock, asio::buffer(*data),
         [this, w, data](const asio::error_code& ec, std::size_t /*written*/) {
             auto ff = w.lock();
             if (!ff || ff->closed) return;
+            total_tcp_rx_buffered_ -= std::min(total_tcp_rx_buffered_, ff->writing_bytes);
+            ff->writing_bytes = 0;
             ff->flushing = false;
             if (ec) {
                 pqvpn::logging::Logger::warn("egress: upstream write failed: {}", ec.message());
                 abort_flow(ff, true);
                 return;
             }
-            // Bytes are safely in the kernel: acknowledge them to the client.
-            send_ack_to_client(ff);
+            // Reuse the drained buffer's capacity for the next batch.
+            if (ff->pending.empty()) {
+                data->clear();
+                ff->pending.swap(*data);
+            }
+            // A window that had closed substantially is reopened explicitly;
+            // otherwise the next data ACK carries the new edge (sending an
+            // unchanged ACK here would look like a duplicate to the client).
+            const auto before = ff->last_advertised_window;
+            if (before < receive_capacity() / 2) send_ack_to_client(ff);
+            if (ff->c_fin_seen && !ff->send_shutdown_done && ff->pending.empty()) {
+                asio::error_code shutdown_ec;
+                ff->sock->shutdown(asio::socket_base::shutdown_type::shutdown_send, shutdown_ec);
+                ff->send_shutdown_done = true;
+                if (ff->fin_sent_c && ff->unacked.empty()) {
+                    abort_flow(ff, false);
+                    return;
+                }
+            }
             try_flush(w); // continue with anything that arrived meanwhile
         });
 }
@@ -838,12 +1041,16 @@ void EgressForwarder::start_server_read(std::weak_ptr<TcpFlow> w) {
     // Backpressure reaches the real upstream socket: once one bounded buffer
     // is retained, stop posting reads. The kernel then advertises a smaller
     // receive window to the origin instead of us resetting a healthy flow.
-    if (f->sbuf_off != 0) {
+    // Compact only once half of the buffer is consumed, so each byte is moved at
+    // most once. Compacting whenever the buffer was merely full shifted ~4 MiB
+    // on every client ACK and pinned one exit core below 100 Mbit/s.
+    if (f->sbuf_off != 0 && f->sbuf_off >= f->sbuf.size() / 2) {
         f->sbuf.erase(f->sbuf.begin(),
                       f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off));
         f->sbuf_off = 0;
     }
-    if (f->sbuf.size() > kMaxServerBuffer - kServerReadSize) return;
+    if (f->sbuf.size() - f->sbuf_off > kMaxServerBuffer - kServerReadSize ||
+        f->sbuf.size() > kMaxServerBuffer + kMaxServerBuffer / 2) return;
     // Same buffer-lifetime rule as start_udp_recv: the handler must own the
     // storage (shared_ptr), not a moved-from local.
     auto buf = std::make_shared<std::vector<uint8_t>>(kServerReadSize);
@@ -867,11 +1074,6 @@ void EgressForwarder::start_server_read(std::weak_ptr<TcpFlow> w) {
                 return;
             }
             ff->last_activity = now_seconds();
-            if (ff->sbuf.size() - ff->sbuf_off + n > kMaxServerBuffer) {
-                pqvpn::logging::Logger::warn("egress: server buffer overflow; resetting flow");
-                abort_flow(ff, true);
-                return;
-            }
             ff->sbuf.insert(ff->sbuf.end(), buf->begin(), buf->begin() + static_cast<long>(n));
             deliver_server_bytes(ff);
             start_server_read(w); // continues only below the high-water mark
@@ -879,48 +1081,70 @@ void EgressForwarder::start_server_read(std::weak_ptr<TcpFlow> w) {
 }
 
 void EgressForwarder::deliver_server_bytes(std::shared_ptr<TcpFlow> f) {
-    if (!f || f->closed || f->pacing_pending) return;
+    if (!f || f->closed || f->pacing_pending || !f->syn_ack_sent) return;
     const auto max_seg = std::min<std::size_t>(f->mss_c, 1460);
     std::size_t emitted_this_turn = 0;
+    const auto active_tcp_flows = std::max<std::size_t>(tcp_flows_.size(), 1);
+    const auto fair_flight_cap = std::clamp(kGlobalInFlightBytes / active_tcp_flows,
+                                            std::size_t{512u * 1024u}, kMaxInFlightBytes);
     while (f->sbuf_off < f->sbuf.size() && !f->closed) {
-        const auto active_tcp_flows = std::max<std::size_t>(tcp_flows_.size(), 1);
-        const auto fair_flight_cap = std::clamp(
-            kGlobalInFlightBytes / active_tcp_flows,
-            std::size_t{512u * 1024u}, kMaxInFlightBytes);
         const auto flight_limit = std::min({f->congestion_window, f->client_window_bytes,
                                             fair_flight_cap});
         // Backpressure: respect both the client's advertised receive window
-        // and our adaptive tunnel congestion window.
-        if (f->unacked_bytes >= flight_limit ||
+        // and our adaptive tunnel congestion window. Selectively acknowledged
+        // bytes have left the network (RFC 6675 "pipe").
+        const auto pipe = f->unacked_bytes - f->sacked_bytes;
+        const auto window_used = f->unacked_bytes; // the client's window counts every byte
+        if (pipe >= std::min(f->congestion_window, fair_flight_cap) ||
+            window_used >= f->client_window_bytes ||
             total_tcp_unacked_bytes_ >= kGlobalInFlightBytes) {
             break; // resume on the next ACK from the client
         }
-        const auto chunk = std::min({max_seg, f->sbuf.size() - f->sbuf_off,
-                                     flight_limit - f->unacked_bytes,
-                                     kGlobalInFlightBytes - total_tcp_unacked_bytes_});
+        const auto room = std::min({flight_limit - std::min(flight_limit, pipe),
+                                    f->client_window_bytes - window_used,
+                                    kGlobalInFlightBytes - total_tcp_unacked_bytes_});
+        const auto chunk = std::min({max_seg, f->sbuf.size() - f->sbuf_off, room});
         if (chunk == 0) break;
-        const auto segment_seq = f->send_next;
-        std::vector<std::uint8_t> segment(
-            f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off),
-            f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off + chunk));
+        // Rate pacing (as Linux fq/BBR do): spread the window over the RTT
+        // instead of emitting it as one burst that overflows the UDP and TUN
+        // queues on either side of the tunnel. Slow start may run at twice the
+        // window rate so it still doubles per RTT.
+        const auto now = std::chrono::steady_clock::now();
+        if (f->srtt > 0.0) {
+            const double rate = pacing_rate(f); // bytes per second
+            if (f->pace_next < now - kPacingSlack) f->pace_next = now - kPacingSlack;
+            if (f->pace_next > now) {
+                schedule_paced_delivery(f, f->pace_next);
+                break;
+            }
+            f->pace_next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(static_cast<double>(chunk) / rate));
+        }
+        SentSegment segment;
+        segment.offset = f->snd_nxt;
+        segment.data.assign(f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off),
+                            f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off + chunk));
+        segment.sent_at = std::chrono::steady_clock::now();
         const bool ok = emit(build_tcp_frame(
                              f->client_mac, kEgressMac, f->server_addr, f->client_addr,
                              f->server_port, f->client_port, kFlagAck, f->send_next, f->recv_next,
-                             65535, {}, segment.data(), segment.size()),
+                             receive_window_field(f), {}, segment.data.data(), segment.data.size()),
                          f->owner_peer);
         if (!ok) {
             pqvpn::logging::Logger::warn("egress: tunnel send failed; dropping flow");
             abort_flow(f, false);
             return;
         }
-        f->unacked.emplace(segment_seq, std::move(segment));
+        f->unacked_rx_segments = 0; // the data segment carried our ACK
+        f->unacked.push_back(std::move(segment));
         f->unacked_bytes += chunk;
         total_tcp_unacked_bytes_ += chunk;
         f->send_next += static_cast<std::uint32_t>(chunk);
+        f->snd_nxt += chunk;
         f->sbuf_off += chunk;
         emitted_this_turn += chunk;
         if (emitted_this_turn >= kPacingBurstBytes && f->sbuf_off < f->sbuf.size()) {
-            schedule_paced_delivery(f);
+            schedule_paced_delivery(f, std::chrono::steady_clock::now() + kPacingInterval);
             break;
         }
     }
@@ -931,11 +1155,11 @@ void EgressForwarder::deliver_server_bytes(std::shared_ptr<TcpFlow> f) {
     if (f->s_eof && f->sbuf.empty() && !f->fin_sent_c) {
         emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
                              f->server_port, f->client_port, kFlagFin | kFlagAck,
-                             f->send_next, f->recv_next, 0, {}),
+                             f->send_next, f->recv_next, receive_window_field(f), {}),
              f->owner_peer);
         f->fin_sent_c = true;
         f->send_next += 1;
-        if (f->c_fin_seen) {
+        if (f->c_fin_seen && f->send_shutdown_done && f->unacked.empty()) {
             abort_flow(f, false);
             return;
         }
@@ -944,11 +1168,12 @@ void EgressForwarder::deliver_server_bytes(std::shared_ptr<TcpFlow> f) {
     arm_retransmit(f);
 }
 
-void EgressForwarder::schedule_paced_delivery(const std::shared_ptr<TcpFlow>& f) {
+void EgressForwarder::schedule_paced_delivery(const std::shared_ptr<TcpFlow>& f,
+                                              std::chrono::steady_clock::time_point when) {
     if (!f || f->closed || f->pacing_pending) return;
     if (!f->pacing_timer) f->pacing_timer = std::make_shared<asio::steady_timer>(io_);
     f->pacing_pending = true;
-    f->pacing_timer->expires_after(kPacingInterval);
+    f->pacing_timer->expires_at(when);
     std::weak_ptr<TcpFlow> weak = f;
     f->pacing_timer->async_wait([this, weak](const asio::error_code& ec) {
         auto flow = weak.lock();
@@ -959,42 +1184,280 @@ void EgressForwarder::schedule_paced_delivery(const std::shared_ptr<TcpFlow>& f)
     });
 }
 
-void EgressForwarder::process_client_ack(const std::shared_ptr<TcpFlow>& f,
-                                         const std::uint32_t ack) {
-    if (!f || f->closed) return;
-    bool advanced = false;
-    std::size_t acknowledged_bytes = 0;
-    for (auto it = f->unacked.begin(); it != f->unacked.end();) {
-        const auto end = it->first + static_cast<std::uint32_t>(it->second.size());
-        if (!seq_lt(ack, end)) {
-            f->unacked_bytes -= it->second.size();
-            total_tcp_unacked_bytes_ -=
-                std::min(total_tcp_unacked_bytes_, it->second.size());
-            acknowledged_bytes += it->second.size();
-            it = f->unacked.erase(it);
-            advanced = true;
-        } else {
-            ++it;
+void EgressForwarder::update_rtt(const std::shared_ptr<TcpFlow>& f, double sample) {
+    // RFC 6298 smoothing.
+    if (f->srtt == 0.0) {
+        f->srtt = sample;
+        f->rttvar = sample / 2;
+    } else {
+        f->rttvar = 0.75 * f->rttvar + 0.25 * std::abs(f->srtt - sample);
+        f->srtt = 0.875 * f->srtt + 0.125 * sample;
+    }
+    f->rto = std::clamp(f->srtt + std::max(0.010, 4 * f->rttvar), kMinRto, kMaxRto);
+}
+
+double EgressForwarder::pacing_rate(const std::shared_ptr<TcpFlow>& f) const {
+    if (f->btl_bw <= 0.0 || f->startup) {
+        // Startup: 2/ln2 like BBR so the flight still doubles each round.
+        return 2.885 * static_cast<double>(f->congestion_window) / std::max(f->srtt, 0.001);
+    }
+    static constexpr double kCycle[8] = {1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    return kCycle[f->cycle_index % 8] * f->btl_bw;
+}
+
+void EgressForwarder::update_model(const std::shared_ptr<TcpFlow>& f,
+                                   const std::uint64_t newly_delivered) {
+    using clock = std::chrono::steady_clock;
+    const auto now = clock::now();
+    f->delivered += newly_delivered;
+    // Minimum RTT over a 10 s window (stale minimums are refreshed).
+    if (f->srtt > 0.0) {
+        const double latest = f->srtt; // smoothed; good enough for a floor
+        if (f->min_rtt == 0.0 || latest < f->min_rtt ||
+            now - f->min_rtt_stamp > std::chrono::seconds(10)) {
+            f->min_rtt = latest;
+            f->min_rtt_stamp = now;
         }
     }
-    if (advanced || !seq_eq(ack, f->last_ack)) {
-        f->last_ack = ack;
+    if (f->min_rtt <= 0.0) return;
+    // Delivery rate over the last minimum RTT.
+    f->delivery_log.emplace_back(now, f->delivered);
+    const auto horizon = std::chrono::duration_cast<clock::duration>(
+        std::chrono::duration<double>(std::max(f->min_rtt, 0.005)));
+    while (f->delivery_log.size() > 2 && now - f->delivery_log[1].first >= horizon)
+        f->delivery_log.pop_front();
+    const auto& [t0, d0] = f->delivery_log.front();
+    const double elapsed = std::chrono::duration<double>(now - t0).count();
+    if (elapsed >= std::max(f->min_rtt, 0.005) * 0.5 && f->delivered > d0) {
+        const double rate = static_cast<double>(f->delivered - d0) / elapsed;
+        // Windowed maximum over ~10 round trips (monotonic deque).
+        const auto window = std::chrono::duration_cast<clock::duration>(
+            std::chrono::duration<double>(std::max(10 * f->min_rtt, 0.5)));
+        while (!f->bw_filter.empty() && f->bw_filter.back().second <= rate) f->bw_filter.pop_back();
+        f->bw_filter.emplace_back(now, rate);
+        while (f->bw_filter.size() > 1 && now - f->bw_filter.front().first > window)
+            f->bw_filter.pop_front();
+        f->btl_bw = f->bw_filter.front().second;
+    }
+    // Round accounting drives startup exit and the gain cycle.
+    if (f->snd_una >= f->round_end) {
+        f->round_end = f->snd_nxt;
+        if (f->startup && f->btl_bw > 0.0) {
+            if (f->btl_bw >= f->full_bw * 1.25) {
+                f->full_bw = f->btl_bw;
+                f->full_bw_rounds = 0;
+            } else if (++f->full_bw_rounds >= 3) {
+                f->startup = false; // bandwidth plateaued: pipe is full
+                f->cycle_stamp = now;
+            }
+        }
+    }
+    const double bdp = f->btl_bw * f->min_rtt;
+    if (f->startup) {
+        f->congestion_window += static_cast<std::size_t>(newly_delivered);
+    } else {
+        if (now - f->cycle_stamp > std::chrono::duration_cast<clock::duration>(
+                                       std::chrono::duration<double>(f->min_rtt))) {
+            ++f->cycle_index;
+            f->cycle_stamp = now;
+        }
+        // Two BDPs absorb delayed and stretched ACKs, as BBR does.
+        f->congestion_window = static_cast<std::size_t>(2.0 * bdp);
+    }
+    f->congestion_window = std::clamp(f->congestion_window, kInitialInFlightBytes, kMaxInFlightBytes);
+}
+
+bool EgressForwarder::retransmit_segment(const std::shared_ptr<TcpFlow>& f, SentSegment& segment) {
+    const auto seq = f->isn_s + 1 + static_cast<std::uint32_t>(segment.offset);
+    segment.retransmitted = true;
+    segment.recovery_retx = true;
+    segment.sent_at = std::chrono::steady_clock::now();
+    if (!emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
+                              f->server_port, f->client_port, kFlagAck, seq, f->recv_next,
+                              receive_window_field(f), {}, segment.data.data(), segment.data.size()),
+              f->owner_peer)) {
+        abort_flow(f, false);
+        return false;
+    }
+    return true;
+}
+
+void EgressForwarder::repair_sacked_holes(const std::shared_ptr<TcpFlow>& f, unsigned budget) {
+    // RFC 6675-style loss repair: every un-SACKed segment that lies below the
+    // highest SACKed byte is presumed lost and resent once per recovery. The
+    // cursor makes each segment be examined once per recovery episode.
+    const auto start = std::max(f->repair_next, f->snd_una);
+    auto seg = std::lower_bound(f->unacked.begin(), f->unacked.end(), start,
+        [](const SentSegment& s, std::uint64_t v) { return s.offset < v; });
+    for (; seg != f->unacked.end() && budget != 0 && !f->closed; ++seg) {
+        if (seg->offset >= f->highest_sacked) break;
+        f->repair_next = seg->offset + seg->data.size();
+        if (seg->sacked || seg->recovery_retx) continue;
+        if (!retransmit_segment(f, *seg)) return;
+        --budget;
+    }
+}
+
+void EgressForwarder::process_client_ack(const std::shared_ptr<TcpFlow>& f,
+                                         const std::uint32_t ack, const bool pure_ack,
+                                         const std::uint8_t* options,
+                                         const std::size_t options_len) {
+    if (!f || f->closed) return;
+    // Translate the 32-bit ACK into the 64-bit stream. Anything outside
+    // [snd_una, snd_nxt] (plus our FIN) is stale or bogus and is ignored.
+    const auto una_seq = f->isn_s + 1 + static_cast<std::uint32_t>(f->snd_una);
+    const auto advance = static_cast<std::uint32_t>(ack - una_seq);
+    const auto outstanding = f->snd_nxt - f->snd_una;
+    const bool covers_fin = f->fin_sent_c && advance == outstanding + 1;
+    if (advance > outstanding && !covers_fin) return;
+    const auto ack_offset = f->snd_una + std::min<std::uint64_t>(advance, outstanding);
+
+    // SACK blocks (RFC 2018) mark segments that already left the network.
+    std::uint64_t newly_delivered = 0;
+    if (f->sack_ok && options && options_len != 0 && !f->unacked.empty()) {
+        for (std::size_t i = 0; i < options_len;) {
+            const auto kind = options[i];
+            if (kind == 0) break;
+            if (kind == 1) { ++i; continue; }
+            if (i + 1 >= options_len) break;
+            const auto len = options[i + 1];
+            if (len < 2 || i + len > options_len) break;
+            if (kind == 5) {
+                for (std::size_t b = i + 2; b + 8 <= i + len; b += 8) {
+                    const auto left = static_cast<std::uint32_t>(ntohl_u(options + b) - una_seq);
+                    const auto right = static_cast<std::uint32_t>(ntohl_u(options + b + 4) - una_seq);
+                    if (left >= right || right > outstanding) continue;
+                    const auto lo = f->snd_una + left, hi = f->snd_una + right;
+                    // Gaps of [lo, hi) not already covered by known SACKed ranges.
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> gaps;
+                    auto cursor = lo;
+                    auto r = f->sacked_ranges.upper_bound(lo);
+                    if (r != f->sacked_ranges.begin()) --r;
+                    for (; r != f->sacked_ranges.end() && r->first < hi; ++r) {
+                        if (r->second <= cursor) continue;
+                        if (r->first > cursor) gaps.emplace_back(cursor, r->first);
+                        cursor = std::max(cursor, r->second);
+                    }
+                    if (cursor < hi) gaps.emplace_back(cursor, hi);
+                    for (const auto& [glo, ghi] : gaps) {
+                        auto seg = std::lower_bound(f->unacked.begin(), f->unacked.end(), glo,
+                            [](const SentSegment& s, std::uint64_t v) { return s.offset < v; });
+                        if (seg != f->unacked.begin() && std::prev(seg)->offset + std::prev(seg)->data.size() > glo)
+                            --seg;
+                        for (; seg != f->unacked.end() && seg->offset < ghi; ++seg) {
+                            const auto end = seg->offset + seg->data.size();
+                            if (seg->offset < lo || end > hi || seg->sacked) continue;
+                            seg->sacked = true;
+                            f->sacked_bytes += seg->data.size();
+                            newly_delivered += seg->data.size();
+                        }
+                    }
+                    // Merge [lo, hi) into the range map.
+                    auto mlo = lo, mhi = hi;
+                    auto next = f->sacked_ranges.upper_bound(mlo);
+                    if (next != f->sacked_ranges.begin()) {
+                        auto prev = std::prev(next);
+                        if (prev->second >= mlo) {
+                            mlo = prev->first;
+                            mhi = std::max(mhi, prev->second);
+                            next = f->sacked_ranges.erase(prev);
+                        }
+                    }
+                    while (next != f->sacked_ranges.end() && next->first <= mhi) {
+                        mhi = std::max(mhi, next->second);
+                        next = f->sacked_ranges.erase(next);
+                    }
+                    f->sacked_ranges.emplace(mlo, mhi);
+                    f->highest_sacked = std::max(f->highest_sacked, mhi);
+                }
+            }
+            i += len;
+        }
+    }
+
+    const bool progressed = ack_offset > f->snd_una;
+    if (progressed) {
+        std::optional<double> sample;
+        const auto now = std::chrono::steady_clock::now();
+        while (!f->unacked.empty()) {
+            auto& front = f->unacked.front();
+            const auto end = front.offset + front.data.size();
+            if (end > ack_offset) {
+                if (front.offset < ack_offset) { // partially acknowledged segment
+                    const auto cut = static_cast<std::size_t>(ack_offset - front.offset);
+                    front.data.erase(front.data.begin(), front.data.begin() + static_cast<std::ptrdiff_t>(cut));
+                    front.offset = ack_offset;
+                    f->unacked_bytes -= cut;
+                    total_tcp_unacked_bytes_ -= std::min(total_tcp_unacked_bytes_, cut);
+                    newly_delivered += cut;
+                }
+                break;
+            }
+            if (!front.retransmitted)
+                sample = std::chrono::duration<double>(now - front.sent_at).count();
+            if (front.sacked) f->sacked_bytes -= front.data.size();
+            else newly_delivered += front.data.size();
+            f->unacked_bytes -= front.data.size();
+            total_tcp_unacked_bytes_ -= std::min(total_tcp_unacked_bytes_, front.data.size());
+            f->unacked.pop_front();
+        }
+        f->snd_una = ack_offset;
+        while (!f->sacked_ranges.empty() && f->sacked_ranges.begin()->second <= f->snd_una)
+            f->sacked_ranges.erase(f->sacked_ranges.begin());
+        if (sample) update_rtt(f, *sample);
         f->duplicate_acks = 0;
         f->retransmit_attempts = 0;
-        // ACK-clocked growth fills the measured WAN path. Pacing prevents the
-        // wider window from becoming one UDP burst; loss still halves it.
-        if (acknowledged_bytes != 0) {
-            const auto growth = acknowledged_bytes;
-            f->congestion_window =
-                std::min(kMaxInFlightBytes, f->congestion_window + growth);
+        f->rto_backoff = 0;
+        if (f->in_recovery) {
+            if (f->snd_una >= f->recover) {
+                f->in_recovery = false; // full ACK: recovery complete
+                for (auto& s : f->unacked) s.recovery_retx = false;
+                f->repair_next = f->snd_una;
+            } else if (!f->unacked.empty() && !f->unacked.front().sacked &&
+                       !f->unacked.front().recovery_retx &&
+                       (!f->sack_ok || f->timeout_recovery ||
+                        f->unacked.front().offset < f->highest_sacked)) {
+                // Partial ACK (RFC 6582): the next hole is lost too. With SACK
+                // that needs evidence of later data having arrived (RFC 6675);
+                // otherwise the segment is merely still in flight, and resending
+                // it on every ACK repeated the whole window.
+                if (!retransmit_segment(f, f->unacked.front())) return;
+            }
+            repair_sacked_holes(f, 2);
         }
-    } else if (!f->unacked.empty() && ++f->duplicate_acks >= 3) {
-        f->duplicate_acks = 0;
-        retransmit_oldest(f);
+    } else if (pure_ack && !f->unacked.empty() && ack_offset == f->snd_una) {
+        ++f->duplicate_acks;
+        const bool sack_loss = f->sacked_bytes >= 3u * f->mss_c;
+        if (!f->in_recovery && (f->duplicate_acks >= 3 || sack_loss)) {
+            // Fast retransmit + SACK-based recovery (RFC 6675).
+            // Loss repair only: the window follows the delivery-rate model,
+            // which already reflects real congestion as a lower bandwidth.
+            f->in_recovery = true;
+            f->timeout_recovery = false;
+            f->recover = f->snd_nxt;
+            f->repair_next = f->snd_una;
+            for (auto& s : f->unacked) s.recovery_retx = false;
+            if (!retransmit_segment(f, f->unacked.front())) return;
+            repair_sacked_holes(f, 2);
+        } else if (f->in_recovery) {
+            repair_sacked_holes(f, 2);
+        }
     }
-    if (f->unacked.empty() && f->retransmit_timer) {
-        f->retransmit_timer->cancel();
-    } else {
+    if (f->closed) return;
+    if (newly_delivered != 0) update_model(f, newly_delivered);
+    if (f->unacked.empty()) {
+        f->rto_armed = false;
+        ++f->rto_generation;
+        f->rto_deadline = {};
+        if (f->retransmit_timer) f->retransmit_timer->cancel();
+        if (f->c_fin_seen && f->fin_sent_c && f->send_shutdown_done && covers_fin) {
+            abort_flow(f, false);
+            return;
+        }
+    } else if (progressed || !f->rto_armed) {
+        f->rto_deadline = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(f->rto));
         arm_retransmit(f);
     }
 }
@@ -1003,41 +1466,69 @@ void EgressForwarder::arm_retransmit(const std::shared_ptr<TcpFlow>& f) {
     if (!f || f->closed || f->unacked.empty()) return;
     if (!f->retransmit_timer)
         f->retransmit_timer = std::make_shared<asio::steady_timer>(io_);
-    f->retransmit_timer->expires_after(std::chrono::milliseconds(1200));
+    const auto now = std::chrono::steady_clock::now();
+    if (!f->rto_armed && f->rto_deadline <= now)
+        f->rto_deadline = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(f->rto * (1u << std::min(f->rto_backoff, 6u))));
+    if (f->rto_armed) return; // the pending wait re-checks the moving deadline
+    f->rto_armed = true;
+    const auto generation = ++f->rto_generation;
+    f->retransmit_timer->expires_at(f->rto_deadline);
     std::weak_ptr<TcpFlow> weak = f;
-    f->retransmit_timer->async_wait([this, weak](const asio::error_code& ec) {
-        if (ec == asio::error::operation_aborted) return;
+    f->retransmit_timer->async_wait([this, weak, generation](const asio::error_code& ec) {
         auto flow = weak.lock();
-        if (!flow || flow->closed || flow->unacked.empty()) return;
-        retransmit_oldest(flow);
-        arm_retransmit(flow);
+        if (!flow || flow->closed || generation != flow->rto_generation) return; // superseded
+        flow->rto_armed = false;
+        if (ec == asio::error::operation_aborted || flow->unacked.empty()) return;
+        if (std::chrono::steady_clock::now() < flow->rto_deadline) {
+            arm_retransmit(flow); // deadline moved forward by newer ACKs
+            return;
+        }
+        on_retransmit_timer(flow);
     });
 }
 
-void EgressForwarder::retransmit_oldest(const std::shared_ptr<TcpFlow>& f) {
-    if (!f || f->closed || f->unacked.empty()) return;
-    if (++f->retransmit_attempts > 8) {
+void EgressForwarder::on_retransmit_timer(const std::shared_ptr<TcpFlow>& f) {
+    if (++f->retransmit_attempts > kMaxRtoAttempts) {
         pqvpn::logging::Logger::warn("egress: client did not ACK tunnel data; dropping flow");
         abort_flow(f, true);
         return;
     }
-    f->congestion_window =
-        std::max(kInitialInFlightBytes, f->congestion_window / 2);
-    const auto& [sequence, payload] = *f->unacked.begin();
-    if (!emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
-                              f->server_port, f->client_port, kFlagAck, sequence, f->recv_next,
-                              65535, {}, payload.data(), payload.size()),
-              f->owner_peer)) {
-        abort_flow(f, false);
+    // RTO: the whole flight is suspect (RFC 6298 5.5 / RFC 5681 3.1). SACK
+    // state may have been reneged, so it is cleared and repair restarts.
+    // A true timeout: restart conservatively and let the model re-probe.
+    f->congestion_window = kInitialInFlightBytes;
+    f->startup = true;
+    f->full_bw = 0.0;
+    f->full_bw_rounds = 0;
+    f->in_recovery = true;
+    f->timeout_recovery = true;
+    f->recover = f->snd_nxt;
+    f->duplicate_acks = 0;
+    for (auto& s : f->unacked) {
+        s.sacked = false;
+        s.recovery_retx = false;
     }
+    f->sacked_bytes = 0;
+    f->sacked_ranges.clear();
+    f->highest_sacked = 0;
+    f->repair_next = f->snd_una;
+    ++f->rto_backoff;
+    if (!retransmit_segment(f, f->unacked.front())) return;
+    f->rto_deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(f->rto * (1u << std::min(f->rto_backoff, 6u))));
+    arm_retransmit(f);
 }
 
 void EgressForwarder::send_ack_to_client(const std::shared_ptr<TcpFlow>& f,
                                          std::uint16_t extra_flags) {
-    if (!f || f->closed) return;
+    if (!f || f->closed || !f->syn_ack_sent) return;
+    f->unacked_rx_segments = 0;
+    const auto window = receive_window_field(f);
     emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
                          f->server_port, f->client_port, kFlagAck | extra_flags, f->send_next,
-                         f->recv_next, 65535, {}),
+                         f->recv_next, window, sack_options(f)),
          f->owner_peer);
 }
 
@@ -1052,8 +1543,15 @@ void EgressForwarder::abort_flow(const std::shared_ptr<TcpFlow>& f, bool reset_c
     }
     total_tcp_unacked_bytes_ -=
         std::min(total_tcp_unacked_bytes_, f->unacked_bytes);
+    total_tcp_rx_buffered_ -=
+        std::min(total_tcp_rx_buffered_, f->pending.size() + f->writing_bytes);
     f->unacked_bytes = 0;
+    f->sacked_bytes = 0;
+    f->sacked_ranges.clear();
     f->unacked.clear();
+    f->ooo.clear();
+    f->ooo_ranges.clear();
+    f->ooo_bytes = 0;
     if (reset_client) {
         emit(build_tcp_frame(f->client_mac, kEgressMac, f->server_addr, f->client_addr,
                              f->server_port, f->client_port, kFlagRst | kFlagAck, f->send_next,
@@ -1108,8 +1606,7 @@ void EgressForwarder::handle_udp(const Mac& client_mac, const asio::ip::address&
             pqvpn::logging::Logger::warn("egress: cannot open UDP socket: {}", open_ec.message());
             return;
         }
-        const bool local_dns = sp == 53 && srv_addr.is_v4() &&
-            srv_addr.to_string() == shield::dns_service_ipv4;
+        const bool local_dns = sp == 53 && srv_addr == kShieldDnsAddress;
         if (srv_addr.is_v6()) {
             f->sock->bind(asio::ip::udp::endpoint(asio::ip::address_v6::any(), 0), open_ec);
         } else {
@@ -1121,7 +1618,8 @@ void EgressForwarder::handle_udp(const Mac& client_mac, const asio::ip::address&
             return;
         }
         f->target = asio::ip::udp::endpoint(
-            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr, sp);
+            local_dns ? asio::ip::make_address("127.0.0.1") : srv_addr,
+            local_dns ? kLocalShieldDnsPort : sp);
         f->last_activity = now_seconds();
         udp_flows_.emplace(key, f);
         pqvpn::logging::Logger::info("egress: new UDP flow {}:{} -> {}:{} ({} bytes)",

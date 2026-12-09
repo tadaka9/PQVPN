@@ -95,24 +95,49 @@ bool run_linux_network_manager(const char* action, const std::string& interface_
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-bool apply_exit_shield(const std::string& internal_ip, const std::string& profile) {
+bool apply_exit_shield(const std::vector<uint8_t>& peer, const std::string& internal_ip,
+                       const std::string& profile) {
     if (!pqvpn::shield::valid_profile(profile)) return false;
-    const pid_t child = ::fork();
-    if (child == 0) {
-        constexpr const char* helper = "/usr/lib/pqvpn/pqvpn-exit-shield";
-        if (::geteuid() == 0) {
-            ::execl(helper, "pqvpn-exit-shield", "assign", internal_ip.c_str(),
-                    profile.c_str(), nullptr);
-        } else {
-            ::execl("/usr/bin/sudo", "sudo", "-n", helper, "assign", internal_ip.c_str(),
-                    profile.c_str(), nullptr);
-        }
-        _exit(127);
+    asio::io_context exchange;
+    asio::local::stream_protocol::socket socket(exchange);
+    asio::steady_timer deadline(exchange, std::chrono::seconds(3));
+    constexpr char digits[] = "0123456789abcdef";
+    std::string identity;
+    identity.reserve(peer.size() * 2);
+    for (auto byte : peer) {
+        identity += digits[byte >> 4];
+        identity += digits[byte & 15];
     }
-    if (child < 0) return false;
-    int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const auto request = internal_ip + " " + profile + " " + identity + "\n";
+    char reply = 0;
+    bool accepted = false;
+    deadline.async_wait([&](const asio::error_code& error) {
+        if (!error) {
+            asio::error_code ignored;
+            socket.close(ignored);
+        }
+    });
+    socket.async_connect(asio::local::stream_protocol::endpoint("/run/pqvpn-shield.sock"),
+        [&](const asio::error_code& error) {
+            if (error) {
+                deadline.cancel();
+                return;
+            }
+            asio::async_write(socket, asio::buffer(request),
+                [&](const asio::error_code& write_error, std::size_t) {
+                    if (write_error) {
+                        deadline.cancel();
+                        return;
+                    }
+                    asio::async_read(socket, asio::buffer(&reply, 1),
+                        [&](const asio::error_code& read_error, std::size_t) {
+                            accepted = !read_error && reply == '1';
+                            deadline.cancel();
+                        });
+                });
+        });
+    exchange.run();
+    return accepted;
 }
 #endif
 
@@ -533,14 +558,14 @@ int main(int argc, char** argv) {
 #ifdef __linux__
     if (config->egress.enabled) {
         node->set_dns_shield_handler([manage_dns_shield = config->egress.manage_dns_shield](
-                                        const std::vector<uint8_t>&, const std::string& ip,
+                                        const std::vector<uint8_t>& peer, const std::string& ip,
                                         const std::string& profile) {
             if (!manage_dns_shield) {
                 if (profile != "off")
                     throw std::runtime_error("exit does not manage DNS Shield profiles");
                 return;
             }
-            if (!apply_exit_shield(ip, profile))
+            if (!apply_exit_shield(peer, ip, profile))
                 throw std::runtime_error("exit Pi-hole policy helper failed closed");
         });
     }
@@ -657,6 +682,7 @@ int main(int argc, char** argv) {
     if (config->egress.enabled) {
         egress = std::make_unique<pqvpn::egress::EgressForwarder>(io);
         auto* eg = egress.get();
+        eg->set_dns_shield_enabled(config->egress.manage_dns_shield);
         eg->set_allow_private_destinations(config->egress.allow_private_destinations);
         std::cout << "user-space egress active; private destinations "
                   << (config->egress.allow_private_destinations ? "allowed" : "blocked") << "\n";

@@ -344,9 +344,6 @@ if(UNIX AND NOT APPLE)
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pqvpn)
   install(PROGRAMS packaging/linux/pqvpn-exit-shield
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pqvpn)
-  install(FILES packaging/linux/pqvpn-exit-shield.sudoers
-    DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/sudoers.d
-    RENAME pqvpn-exit-shield)
   install(PROGRAMS packaging/linux/pqvpn-research-compute
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pqvpn)
   install(PROGRAMS packaging/transports/pqvpn-tcp-relay.py
@@ -357,6 +354,8 @@ if(UNIX AND NOT APPLE)
   install(FILES packaging/linux/pqvpn-seed-tcp.service
                 packaging/linux/pqvpn-seed-health.service
                 packaging/linux/pqvpn-seed-health.timer
+                packaging/linux/pqvpn-shield.socket
+                packaging/linux/pqvpn-shield@.service
                 packaging/linux/pqvpn-shield-refresh.service
                 packaging/linux/pqvpn-shield-refresh.timer
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
