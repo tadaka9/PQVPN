@@ -127,6 +127,7 @@ struct TcpFlow {
     unsigned retransmit_attempts = 0; // consecutive RTO expirations
     std::size_t congestion_window = 32u * 1024u;
     bool in_recovery = false;
+    bool timeout_recovery = false;    // recovery began with an RTO: SACK state is gone
     std::uint64_t recover = 0;        // snd_nxt when recovery started
     // Large WAN bandwidth-delay products need a wider ACK-clocked flight, but
     // emitting that flight in one event-loop turn creates a destructive UDP

@@ -1041,10 +1041,10 @@ void EgressForwarder::start_server_read(std::weak_ptr<TcpFlow> w) {
     // Backpressure reaches the real upstream socket: once one bounded buffer
     // is retained, stop posting reads. The kernel then advertises a smaller
     // receive window to the origin instead of us resetting a healthy flow.
-    // Compact lazily: shifting the buffer on every ACK costs a memmove of the
-    // whole buffer per packet at high rates.
-    if (f->sbuf_off != 0 && (f->sbuf_off >= f->sbuf.size() / 2 ||
-                             f->sbuf.size() > kMaxServerBuffer - kServerReadSize)) {
+    // Compact only once half of the buffer is consumed, so each byte is moved at
+    // most once. Compacting whenever the buffer was merely full shifted ~4 MiB
+    // on every client ACK and pinned one exit core below 100 Mbit/s.
+    if (f->sbuf_off != 0 && f->sbuf_off >= f->sbuf.size() / 2) {
         f->sbuf.erase(f->sbuf.begin(),
                       f->sbuf.begin() + static_cast<std::ptrdiff_t>(f->sbuf_off));
         f->sbuf_off = 0;
@@ -1414,8 +1414,13 @@ void EgressForwarder::process_client_ack(const std::shared_ptr<TcpFlow>& f,
                 for (auto& s : f->unacked) s.recovery_retx = false;
                 f->repair_next = f->snd_una;
             } else if (!f->unacked.empty() && !f->unacked.front().sacked &&
-                       !f->unacked.front().recovery_retx) {
-                // Partial ACK (RFC 6582): the next hole is lost too.
+                       !f->unacked.front().recovery_retx &&
+                       (!f->sack_ok || f->timeout_recovery ||
+                        f->unacked.front().offset < f->highest_sacked)) {
+                // Partial ACK (RFC 6582): the next hole is lost too. With SACK
+                // that needs evidence of later data having arrived (RFC 6675);
+                // otherwise the segment is merely still in flight, and resending
+                // it on every ACK repeated the whole window.
                 if (!retransmit_segment(f, f->unacked.front())) return;
             }
             repair_sacked_holes(f, 2);
@@ -1428,6 +1433,7 @@ void EgressForwarder::process_client_ack(const std::shared_ptr<TcpFlow>& f,
             // Loss repair only: the window follows the delivery-rate model,
             // which already reflects real congestion as a lower bandwidth.
             f->in_recovery = true;
+            f->timeout_recovery = false;
             f->recover = f->snd_nxt;
             f->repair_next = f->snd_una;
             for (auto& s : f->unacked) s.recovery_retx = false;
@@ -1496,6 +1502,7 @@ void EgressForwarder::on_retransmit_timer(const std::shared_ptr<TcpFlow>& f) {
     f->full_bw = 0.0;
     f->full_bw_rounds = 0;
     f->in_recovery = true;
+    f->timeout_recovery = true;
     f->recover = f->snd_nxt;
     f->duplicate_acks = 0;
     for (auto& s : f->unacked) {

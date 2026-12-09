@@ -1,6 +1,9 @@
 #ifndef PQVPN_NETWORK_HPP
 #define PQVPN_NETWORK_HPP
 
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
 #include <string>
 #include <string_view>
 #include <memory>
@@ -108,6 +111,7 @@ private:
                             std::vector<uint8_t>(receive_buffer_.begin(), receive_buffer_.begin() + bytes_received),
                             remote_endpoint_);
                     }
+                    drain_queued();
                     receive_next();
                 } else if (error != asio::error::operation_aborted) {
                     spdlog::error("UDP receive failed: {}", error.message());
@@ -115,6 +119,34 @@ private:
                 }
             });
     }
+
+    // A busy sender emits long bursts per I/O turn. Reading only one datagram
+    // per turn then starves the receive path until the socket buffer overflows
+    // (lost ACKs), so take what is already queued, within a bound.
+    void drain_queued() {
+        for (int count = 0; count < kReceiveBatch && socket_.is_open(); ++count) {
+#ifdef __linux__
+            auto length = static_cast<socklen_t>(remote_endpoint_.capacity());
+            const auto received = ::recvfrom(socket_.native_handle(), receive_buffer_.data(),
+                receive_buffer_.size(), MSG_DONTWAIT, remote_endpoint_.data(), &length);
+            if (received < 0) return;
+            remote_endpoint_.resize(length);
+            const auto bytes = static_cast<std::size_t>(received);
+#else
+            asio::error_code error;
+            if (socket_.available(error) == 0 || error) return;
+            const auto bytes = socket_.receive_from(asio::buffer(receive_buffer_), remote_endpoint_, 0, error);
+            if (error) return;
+#endif
+            if (receive_handler_) {
+                receive_handler_(
+                    std::vector<uint8_t>(receive_buffer_.begin(), receive_buffer_.begin() + bytes),
+                    remote_endpoint_);
+            }
+        }
+    }
+
+    static constexpr int kReceiveBatch = 128;
 
     // Maximum IPv4 UDP datagram size (65535 bytes on the wire). The buffer is
     // deliberately sized to the protocol maximum and NOT configurable: a
