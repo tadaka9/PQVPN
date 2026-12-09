@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -23,6 +25,18 @@ using FrameSender =
 
 struct Mac {
     std::array<std::uint8_t, 6> b{};
+};
+
+// One segment emitted towards the client and retained until it is
+// cumulatively acknowledged. Offsets are 64-bit stream positions so ordering
+// survives 32-bit sequence wraparound on long transfers.
+struct SentSegment {
+    std::uint64_t offset = 0;
+    std::vector<uint8_t> data;
+    std::chrono::steady_clock::time_point sent_at{};
+    bool retransmitted = false;     // Karn: no RTT samples from retransmissions
+    bool sacked = false;            // selectively acknowledged by the client
+    bool recovery_retx = false;     // already repaired in the current recovery
 };
 
 // One bridged TCP flow: a synthesized client-side handshake plus two real
@@ -43,32 +57,77 @@ struct TcpFlow {
     std::uint32_t isn_c = 0; // client ISN (host order)
     std::uint32_t isn_s = 0; // chosen ISN for the S->C direction
     std::uint16_t mss_c = 1460;
+    bool client_window_scale_ok = false; // client offered RFC 7323 scaling
     std::uint8_t client_window_scale = 0;
+    bool sack_ok = false;                // client offered SACK-permitted
     std::size_t client_window_bytes = 65535;
 
-    // Client -> server byte extraction (client sequence space).
-    std::uint32_t recv_next = 0; // next expected seq from the client
-    std::vector<uint8_t> pending; // in-order bytes not yet written upstream
-    std::map<std::uint32_t, std::vector<uint8_t>> ooo; // out-of-order segments
+    // ---- Client -> server (upload). The bridge is the TCP receiver. ----
+    std::uint32_t recv_next = 0;     // next expected seq from the client
+    std::uint64_t recv_offset = 0;   // stream offset of recv_next
+    std::vector<uint8_t> pending;    // in-order bytes not yet handed upstream
+    std::size_t writing_bytes = 0;   // bytes inside the active upstream write
+    std::map<std::uint64_t, std::vector<uint8_t>> ooo; // offset -> bytes
+    std::size_t ooo_bytes = 0;
+    // Merged [start, end) ranges of ooo, so SACK generation is O(blocks).
+    std::map<std::uint64_t, std::uint64_t> ooo_ranges;
+    std::uint64_t last_ooo_offset = 0; // most recent OOO arrival (first SACK block)
+    std::uint64_t advertised_edge = 0; // right edge already promised (never shrinks)
+    std::size_t last_advertised_window = 0;
+    unsigned unacked_rx_segments = 0;  // delayed-ACK counter
+    bool ack_scheduled = false;
     bool flushing = false;
     bool c_fin_seen = false;
     bool send_shutdown_done = false;
 
-    // Server -> client delivery (our own sequence space).
-    std::uint32_t send_next = 0;
+    // ---- Server -> client (download). The bridge is the TCP sender. ----
+    std::uint32_t send_next = 0;     // next sequence number to emit
+    std::uint64_t snd_una = 0;       // oldest unacknowledged stream offset
+    std::uint64_t snd_nxt = 0;       // next stream offset to emit
     std::vector<uint8_t> sbuf;
     std::size_t sbuf_off = 0;
     bool server_read_pending = false;
     // Bytes already emitted into the lossy tunnel but not cumulatively ACKed
     // by the client.  The egress bridge terminates TCP, so it must retain and
     // retransmit these bytes itself; the upstream kernel socket cannot do it.
-    std::map<std::uint32_t, std::vector<uint8_t>> unacked;
+    std::deque<SentSegment> unacked;
     std::size_t unacked_bytes = 0;
+    std::size_t sacked_bytes = 0;
+    // Merged SACKed ranges and the loss-repair cursor keep per-ACK work
+    // proportional to what changed, not to the size of the flight.
+    std::map<std::uint64_t, std::uint64_t> sacked_ranges;
+    std::uint64_t highest_sacked = 0;
+    std::uint64_t repair_next = 0;
     std::shared_ptr<asio::steady_timer> retransmit_timer;
-    std::uint32_t last_ack = 0;
+    std::chrono::steady_clock::time_point rto_deadline{};
+    bool rto_armed = false;
+    std::uint64_t rto_generation = 0; // stale timer completions are ignored
+    double srtt = 0.0, rttvar = 0.0; // seconds; srtt == 0 means no sample yet
+    double rto = 1.0;                // seconds (RFC 6298 initial value)
+    unsigned rto_backoff = 0;
     unsigned duplicate_acks = 0;
-    unsigned retransmit_attempts = 0;
+    std::size_t last_client_window = 0; // RFC 5681: a window update is not a duplicate
+    std::chrono::steady_clock::time_point pace_next{}; // earliest time for the next segment
+    // Model-based congestion control for the tunnel leg (BBR-style): the
+    // tunnel loses datagrams for reasons unrelated to congestion, so the
+    // window follows the measured delivery rate and minimum RTT instead of
+    // collapsing on every random loss.
+    std::uint64_t delivered = 0;                 // bytes ACKed or SACKed so far
+    std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> delivery_log;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, double>> bw_filter; // windowed max
+    double btl_bw = 0.0;                         // bytes per second
+    double min_rtt = 0.0;                        // seconds
+    std::chrono::steady_clock::time_point min_rtt_stamp{};
+    bool startup = true;
+    double full_bw = 0.0;
+    unsigned full_bw_rounds = 0;
+    std::uint64_t round_end = 0;                 // round trip ends when snd_una passes this
+    unsigned cycle_index = 0;
+    std::chrono::steady_clock::time_point cycle_stamp{};
+    unsigned retransmit_attempts = 0; // consecutive RTO expirations
     std::size_t congestion_window = 32u * 1024u;
+    bool in_recovery = false;
+    std::uint64_t recover = 0;        // snd_nxt when recovery started
     // Large WAN bandwidth-delay products need a wider ACK-clocked flight, but
     // emitting that flight in one event-loop turn creates a destructive UDP
     // burst. The pacing timer yields between bounded batches.
@@ -260,11 +319,23 @@ private:
     void try_flush(std::weak_ptr<TcpFlow> w);
     void start_server_read(std::weak_ptr<TcpFlow> w);
     void deliver_server_bytes(std::shared_ptr<TcpFlow> f);
-    void schedule_paced_delivery(const std::shared_ptr<TcpFlow>& f);
-    void process_client_ack(const std::shared_ptr<TcpFlow>& f, std::uint32_t ack);
+    void schedule_paced_delivery(const std::shared_ptr<TcpFlow>& f,
+                                 std::chrono::steady_clock::time_point when);
+    void process_client_ack(const std::shared_ptr<TcpFlow>& f, std::uint32_t ack,
+                            bool pure_ack, const std::uint8_t* options,
+                            std::size_t options_len);
     void arm_retransmit(const std::shared_ptr<TcpFlow>& f);
-    void retransmit_oldest(const std::shared_ptr<TcpFlow>& f);
+    void on_retransmit_timer(const std::shared_ptr<TcpFlow>& f);
+    bool retransmit_segment(const std::shared_ptr<TcpFlow>& f, SentSegment& segment);
+    void repair_sacked_holes(const std::shared_ptr<TcpFlow>& f, unsigned budget);
+    void update_rtt(const std::shared_ptr<TcpFlow>& f, double sample);
+    void update_model(const std::shared_ptr<TcpFlow>& f, std::uint64_t newly_delivered);
+    [[nodiscard]] double pacing_rate(const std::shared_ptr<TcpFlow>& f) const;
     void send_ack_to_client(const std::shared_ptr<TcpFlow>& f, std::uint16_t extra_flags = 0);
+    void schedule_ack(const std::shared_ptr<TcpFlow>& f);
+    [[nodiscard]] std::size_t receive_capacity() const;
+    [[nodiscard]] std::uint16_t receive_window_field(const std::shared_ptr<TcpFlow>& f);
+    [[nodiscard]] std::vector<uint8_t> sack_options(const std::shared_ptr<TcpFlow>& f) const;
     void abort_flow(const std::shared_ptr<TcpFlow>& f, bool reset_client);
 
     // UDP flow lifecycle.
@@ -316,6 +387,9 @@ private:
     // emit, cumulative ACK and teardown, and prevents authenticated peers from
     // multiplying the per-flow high-speed window into unbounded memory use.
     std::size_t total_tcp_unacked_bytes_ = 0;
+    // Aggregate in-order upload bytes buffered across every client (pending
+    // plus active upstream writes); bounds the advertised receive windows.
+    std::size_t total_tcp_rx_buffered_ = 0;
 
     asio::steady_timer sweeper_;
     bool sweeping_ = false;

@@ -51,6 +51,9 @@ down() {
       done
     fi
   fi
+  # Restore the TCP buffer ceilings raised for the tunnel's bandwidth-delay product.
+  if [[ -n "${saved_tcp_rmem:-}" ]]; then sysctl -qw net.ipv4.tcp_rmem="$saved_tcp_rmem" 2>/dev/null || true; fi
+  if [[ -n "${saved_tcp_wmem:-}" ]]; then sysctl -qw net.ipv4.tcp_wmem="$saved_tcp_wmem" 2>/dev/null || true; fi
   ip addr flush dev "$tun" scope global 2>/dev/null || true
   ip link set "$tun" down 2>/dev/null || true
   ip tuntap del dev "$tun" mode tun 2>/dev/null || true
@@ -96,7 +99,7 @@ chmod 0600 "$state"
 # Start from a known owned state. A crash intentionally leaves the firewall
 # closed; the next authenticated start replaces it transactionally.
 nft delete table inet pqvpn 2>/dev/null || true
-ip link set "$tun" up mtu 1380
+ip link set "$tun" up mtu 1380 txqueuelen 1000
 ip addr replace "$internal_ip/10" dev "$tun"
 if [[ -n "$physical_via" ]]; then
   IFS=',' read -ra control_ips <<<"$control_ips_csv"
@@ -126,7 +129,32 @@ EOF
 # The host route above keeps the encrypted control/data socket outside the
 # tunnel. Everything else moves through pqvpn0; IPv6 is explicitly unreachable
 # until the exit's IPv6 data path is independently verified.
-ip -4 route replace default dev "$tun" metric 5
+# Throughput tuning for connections that use the tunnel.
+# 1) BBR for routes through the tunnel only (per-route congctl): the tunnel
+#    leg can drop datagrams for reasons unrelated to congestion, and
+#    loss-based CUBIC collapses on a ~50-70 ms path. Other routes keep the
+#    system default.
+tun_congctl=()
+if modprobe -q tcp_bbr 2>/dev/null || true; grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  tun_congctl=(congctl bbr)
+fi
+# 2) TCP buffer ceilings large enough for ~1 Gbit/s at 70 ms (8.75 MB of
+#    flight, plus headroom). Only the maxima are raised; defaults and
+#    autotuning are unchanged, and the previous values return on disconnect.
+raise_tcp_ceiling() {
+  local key="$1" current
+  current="$(sysctl -n "$key" 2>/dev/null)" || return 0
+  read -r min def max <<<"$current"
+  [[ "$max" =~ ^[0-9]+$ ]] || return 0
+  if (( max < 33554432 )); then
+    printf 'saved_%s=%q\n' "${key##*.}" "$current" >>"$state"
+    sysctl -qw "$key=$min $def 33554432" 2>/dev/null || true
+  fi
+}
+raise_tcp_ceiling net.ipv4.tcp_rmem
+raise_tcp_ceiling net.ipv4.tcp_wmem
+
+ip -4 route replace default dev "$tun" metric 5 "${tun_congctl[@]}"
 ip -6 route replace unreachable default metric 5
 case "$shield_profile" in
   dnscrypt)

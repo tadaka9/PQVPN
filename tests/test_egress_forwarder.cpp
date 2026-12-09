@@ -443,8 +443,13 @@ TEST_CASE("TCP flow synthesizes the handshake and bridges byte streams both ways
     const char* request = "EGRESS-REQUEST";
     auto data_seg = pqvpn::egress::build_tcp_frame(egress, client, c_addr, srv_addr, 54321, port,
                                                    0x18, ISN_C + 1, ISN_S + 1, 65535, {},
-                                                   reinterpret_cast<const uint8_t*>(request), 14);
+                                                   reinterpret_cast<const uint8_t*>(request), 8);
     REQUIRE(h.feed(data_seg));
+    auto overlap = pqvpn::egress::build_tcp_frame(egress, client, c_addr, srv_addr, 54321, port,
+                                                  0x18, ISN_C + 5, ISN_S + 1, 65535, {},
+                                                  reinterpret_cast<const uint8_t*>(request + 4), 10);
+    REQUIRE(h.feed(overlap));
+    REQUIRE(wait_until(h.io, 3000, [&] { return server_received.size() >= 14; }));
 
     // 5) Half-close.
     auto fin_seg = pqvpn::egress::build_tcp_frame(egress, client, c_addr, srv_addr, 54321, port,
@@ -478,7 +483,9 @@ TEST_CASE("TCP flow synthesizes the handshake and bridges byte streams both ways
         if ((s.flags & 0x12) == 0x12 && s.ack == ISN_C + 1) continue; // SYN-ACK
         if (s.payload.empty()) continue;
         REQUIRE(s.seq == expected_seq);
-        REQUIRE(s.ack == ISN_C + 15); // cumulative ACK of the full request (+FIN not yet acked)
+        // Cumulative ACK of the full request plus the client's FIN, which
+        // consumes one sequence number and must be acknowledged (RFC 9293).
+        REQUIRE(s.ack == ISN_C + 16);
         expected_seq += static_cast<std::uint32_t>(s.payload.size());
         first = false;
     }
@@ -1214,4 +1221,283 @@ TEST_CASE("one exit serves several clients: replies bind to the owning peer", "[
 
     // Both flows live on the same exit at once.
     REQUIRE(h.fwd.flow_count() >= 2);
+}
+
+namespace {
+
+// IPv4 TCP header view for the flow-control regressions below.
+const std::uint8_t* tcp_header(const std::vector<uint8_t>& frame) {
+    if (frame.size() < 54 || r_u16(frame.data() + 12) != 0x0800) return nullptr;
+    const auto ihl = static_cast<std::size_t>(frame[14] & 0x0F) * 4u;
+    if (frame[14 + 9] != 6) return nullptr;
+    return frame.data() + 14 + ihl;
+}
+
+struct Bridge {
+    Harness h;
+    asio::ip::tcp::acceptor acc{h.io};
+    std::shared_ptr<asio::ip::tcp::socket> server;
+    const asio::ip::address client_addr = asio::ip::make_address("10.8.0.2");
+    const asio::ip::address server_addr = asio::ip::make_address("127.0.0.1");
+    std::uint16_t port = 0;
+    std::uint32_t isn_c = 0x01020304u;
+    std::uint32_t isn_s = 0;
+    const Mac client{kClientMac};
+    const Mac egress{kEgressMacExpected};
+
+    Bridge() {
+        acc.open(asio::ip::tcp::v4());
+        acc.set_option(asio::socket_base::reuse_address(true));
+        acc.bind({asio::ip::make_address("127.0.0.1"), 0});
+        acc.listen();
+        port = acc.local_endpoint().port();
+        server = std::make_shared<asio::ip::tcp::socket>(h.io);
+        acc.async_accept(*server, [](const asio::error_code&) {});
+    }
+
+    std::vector<uint8_t> segment(std::uint16_t flags, std::uint32_t seq, std::uint32_t ack,
+                                 const std::vector<uint8_t>& options = {},
+                                 const std::uint8_t* data = nullptr, std::size_t len = 0,
+                                 std::uint16_t window = 65535) {
+        return pqvpn::egress::build_tcp_frame(egress, client, client_addr, server_addr, 54321,
+                                              port, flags, seq, ack, window, options, data, len);
+    }
+
+    // SYN with MSS 1400, window scale 7 and SACK-permitted, then the
+    // handshake-completing ACK.
+    void open() {
+        const std::vector<std::uint8_t> options = {2, 4, 0x05, 0x78, 1, 3, 3, 7, 1, 1, 4, 2};
+        REQUIRE(h.feed(segment(0x02, isn_c, 0, options)));
+        REQUIRE(wait_until(h.io, 3000, [&] {
+            for (const auto& frame : h.sent) {
+                TcpSegment s;
+                if (parse_tcp_segment(frame, s) && (s.flags & 0x12) == 0x12) {
+                    isn_s = s.seq;
+                    return true;
+                }
+            }
+            return false;
+        }));
+        REQUIRE(h.feed(segment(0x10, isn_c + 1, isn_s + 1)));
+        REQUIRE(wait_until(h.io, 3000, [&] { return server->is_open(); }));
+    }
+
+    bool saw_reset() const {
+        for (const auto& frame : h.sent) {
+            TcpSegment s;
+            if (parse_tcp_segment(frame, s) && (s.flags & 0x04)) return true;
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+TEST_CASE("upload flow control closes the window instead of resetting the flow",
+          "[egress][tcp][upload]") {
+    Bridge b;
+    b.open();
+    // The synthesized SYN-ACK echoes window scaling and SACK.
+    bool scaled = false, sack = false;
+    for (const auto& frame : b.h.sent) {
+        const auto* l4 = tcp_header(frame);
+        if (!l4 || (l4[13] & 0x12) != 0x12) continue;
+        const auto dataoff = static_cast<std::size_t>(l4[12] >> 4) * 4u;
+        for (std::size_t i = 20; i < dataoff;) {
+            if (l4[i] == 1) { ++i; continue; }
+            if (l4[i] == 0) break;
+            if (l4[i] == 3) scaled = l4[i + 2] == 8;
+            if (l4[i] == 4) sack = true;
+            i += l4[i + 1];
+        }
+    }
+    REQUIRE(scaled);
+    REQUIRE(sack);
+
+    // The upstream server does not read: push far more than any buffer
+    // could hold, honouring only what the bridge advertises.
+    std::vector<std::uint8_t> chunk(1400, 0x42);
+    std::uint32_t seq = b.isn_c + 1;
+    std::size_t accepted = 0;
+    std::uint64_t right_edge = 65535;
+    for (int round = 0; round < 64; ++round) {
+        for (int i = 0; i < 400; ++i) {
+            REQUIRE(b.h.feed(b.segment(0x18, seq, b.isn_s + 1, {}, chunk.data(), chunk.size())));
+            seq += static_cast<std::uint32_t>(chunk.size());
+        }
+        b.h.io.run_for(std::chrono::milliseconds(5));
+        // Read back the latest cumulative ACK and window.
+        std::uint32_t acked = b.isn_c + 1;
+        std::uint16_t window = 0;
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            const auto* l4 = tcp_header(frame);
+            if (!l4 || !parse_tcp_segment(frame, s) || (s.flags & 0x02)) continue;
+            acked = s.ack;
+            window = r_u16(l4 + 14);
+        }
+        accepted = acked - (b.isn_c + 1);
+        right_edge = accepted + (static_cast<std::uint64_t>(window) << 8);
+        seq = acked; // go back-N to the acknowledged point, like a real sender after a timeout
+        if (window == 0) break;
+    }
+    REQUIRE_FALSE(b.saw_reset());
+    // Flow control engaged: the window closed while the server stalled, and
+    // the bridge never acknowledged more than it could buffer.
+    REQUIRE(right_edge - accepted == 0);
+    // Bytes beyond the bridge's 8 MiB window sit in the kernel socket buffers
+    // of the stalled loopback connection; nothing grows without bound.
+    REQUIRE(accepted <= 64u * 1024u * 1024u);
+    REQUIRE(accepted > 1024u * 1024u);
+
+    // Once the server drains, every acknowledged byte arrives intact.
+    std::vector<std::uint8_t> sink(1 << 20);
+    std::size_t received = 0;
+    REQUIRE(wait_until(b.h.io, 10000, [&] {
+        asio::error_code ec;
+        while (b.server->available(ec) > 0 && !ec) {
+            const auto n = b.server->read_some(asio::buffer(sink), ec);
+            for (std::size_t i = 0; i < n; ++i) REQUIRE(sink[i] == 0x42);
+            received += n;
+        }
+        return received >= accepted;
+    }));
+    REQUIRE(received == accepted);
+}
+
+TEST_CASE("upload reordering beyond 64 segments is SACKed, not reset", "[egress][tcp][upload]") {
+    Bridge b;
+    b.open();
+    // Lose the first segment of a 300-segment burst; everything after it is
+    // out of order until the retransmission fills the hole.
+    std::vector<std::uint8_t> data(300 * 1000);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 7);
+    for (int i = 1; i < 300; ++i)
+        REQUIRE(b.h.feed(b.segment(0x18, b.isn_c + 1 + static_cast<std::uint32_t>(i * 1000),
+                                   b.isn_s + 1, {}, data.data() + i * 1000, 1000)));
+    REQUIRE_FALSE(b.saw_reset());
+    // Duplicate ACKs carry a SACK block covering the received range.
+    bool saw_sack = false;
+    for (const auto& frame : b.h.sent) {
+        const auto* l4 = tcp_header(frame);
+        if (!l4) continue;
+        const auto dataoff = static_cast<std::size_t>(l4[12] >> 4) * 4u;
+        for (std::size_t i = 20; i + 10 <= dataoff;) {
+            if (l4[i] == 1) { ++i; continue; }
+            if (l4[i] == 5) {
+                saw_sack = r_u32(l4 + i + 2) == b.isn_c + 1 + 1000 &&
+                           r_u32(l4 + i + 6) == b.isn_c + 1 + 300000;
+            }
+            if (l4[i] < 2) break;
+            i += l4[i + 1];
+        }
+    }
+    REQUIRE(saw_sack);
+    REQUIRE(b.h.feed(b.segment(0x18, b.isn_c + 1, b.isn_s + 1, {}, data.data(), 1000)));
+    std::vector<std::uint8_t> got;
+    std::vector<std::uint8_t> sink(1 << 16);
+    REQUIRE(wait_until(b.h.io, 5000, [&] {
+        asio::error_code ec;
+        while (b.server->available(ec) > 0 && !ec) {
+            const auto n = b.server->read_some(asio::buffer(sink), ec);
+            got.insert(got.end(), sink.begin(), sink.begin() + static_cast<std::ptrdiff_t>(n));
+        }
+        return got.size() >= data.size();
+    }));
+    REQUIRE(got == data);
+}
+
+TEST_CASE("download loss is repaired once per hole and never drops the flow",
+          "[egress][tcp][download]") {
+    Bridge b;
+    b.open();
+    constexpr std::size_t body_size = 512u * 1024u;
+    std::vector<std::uint8_t> body(body_size, 0x77);
+    asio::async_write(*b.server, asio::buffer(body), [](const asio::error_code&, std::size_t) {});
+    // Collect the initial flight, then pretend its first segment was lost.
+    REQUIRE(wait_until(b.h.io, 3000, [&] {
+        std::size_t bytes = 0;
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            if (parse_tcp_segment(frame, s)) bytes += s.payload.size();
+        }
+        return bytes >= 16u * 1024u;
+    }));
+    std::vector<TcpSegment> flight;
+    for (const auto& frame : b.h.sent) {
+        TcpSegment s;
+        if (parse_tcp_segment(frame, s) && !s.payload.empty()) flight.push_back(s);
+    }
+    REQUIRE(flight.size() >= 8);
+    const auto hole = flight.front().seq;
+    const auto hole_end = hole + static_cast<std::uint32_t>(flight.front().payload.size());
+    const auto sacked_end = flight.back().seq + static_cast<std::uint32_t>(flight.back().payload.size());
+    // Hundreds of duplicate ACKs with SACK: exactly one fast retransmission
+    // of the hole, and no reset (the old code aborted after 8 "attempts").
+    std::vector<std::uint8_t> sack = {1, 1, 5, 10};
+    for (auto v : {hole_end, sacked_end})
+        for (int shift = 24; shift >= 0; shift -= 8) sack.push_back(static_cast<std::uint8_t>(v >> shift));
+    const auto before = b.h.sent.size();
+    for (int i = 0; i < 300; ++i)
+        REQUIRE(b.h.feed(b.segment(0x10, b.isn_c + 1, hole, sack)));
+    std::size_t hole_retransmissions = 0;
+    for (std::size_t i = before; i < b.h.sent.size(); ++i) {
+        TcpSegment s;
+        if (parse_tcp_segment(b.h.sent[i], s) && s.seq == hole && !s.payload.empty())
+            ++hole_retransmissions;
+    }
+    REQUIRE(hole_retransmissions == 1);
+    REQUIRE_FALSE(b.saw_reset());
+    // The repair lands: the cumulative ACK jumps over the SACKed range and
+    // the rest of the body is delivered.
+    std::uint32_t acked = sacked_end;
+    REQUIRE(b.h.feed(b.segment(0x10, b.isn_c + 1, acked)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (acked - (b.isn_s + 1) < body_size && std::chrono::steady_clock::now() < deadline) {
+        b.h.io.run_for(std::chrono::milliseconds(5));
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            if (!parse_tcp_segment(frame, s) || s.payload.empty()) continue;
+            const auto end = s.seq + static_cast<std::uint32_t>(s.payload.size());
+            if (pqvpn::egress::seq_lt(acked, end) && !pqvpn::egress::seq_lt(acked, s.seq)) acked = end;
+        }
+        REQUIRE(b.h.feed(b.segment(0x10, b.isn_c + 1, acked)));
+    }
+    REQUIRE(acked - (b.isn_s + 1) == body_size);
+    REQUIRE_FALSE(b.saw_reset());
+}
+
+TEST_CASE("retransmission timer keeps firing while data stays unacknowledged",
+          "[egress][tcp][download]") {
+    Bridge b;
+    b.open();
+    std::vector<std::uint8_t> body(4000, 0x33);
+    asio::async_write(*b.server, asio::buffer(body), [](const asio::error_code&, std::size_t) {});
+    REQUIRE(wait_until(b.h.io, 3000, [&] {
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            if (parse_tcp_segment(frame, s) && !s.payload.empty()) return true;
+        }
+        return false;
+    }));
+    // ACK the empty prefix only, so the timer is armed, cancelled-free and
+    // re-armed by later sends; then go silent.
+    const auto first = [&] {
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            if (parse_tcp_segment(frame, s) && !s.payload.empty()) return s.seq;
+        }
+        return std::uint32_t{0};
+    }();
+    auto copies = [&] {
+        std::size_t n = 0;
+        for (const auto& frame : b.h.sent) {
+            TcpSegment s;
+            if (parse_tcp_segment(frame, s) && s.seq == first && !s.payload.empty()) ++n;
+        }
+        return n;
+    };
+    // Initial RTO is 1 s, then 2 s (exponential backoff).
+    REQUIRE(wait_until(b.h.io, 2500, [&] { return copies() >= 2; }));
+    REQUIRE(wait_until(b.h.io, 4000, [&] { return copies() >= 3; }));
 }
